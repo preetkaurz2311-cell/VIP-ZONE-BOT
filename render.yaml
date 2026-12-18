@@ -1,0 +1,22 @@
+services:
+  - type: worker
+    name: vip-store-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python spot.py
+    disk:
+      name: vip-store-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: PAYZAPI_KEY
+        sync: false
+      - key: ADMIN_ID
+        value: "8280336928"
+      - key: VIP_GROUP_ID
+        value: "-1004441232280"
+      - key: DB_PATH
+        value: /var/data/subscriptions.db
