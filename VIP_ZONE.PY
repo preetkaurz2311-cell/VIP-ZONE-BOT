@@ -308,9 +308,7 @@ def create_payzapi_order(user_id, plan_key):
     )
 
     if expected_amount <= 0:
-        raise ValueError(
-            "PayZapi ne invalid payment amount ditta."
-        )
+        raise ValueError("Invalid payment amount")
 
     now = utc_now()
     expires = now + timedelta(
@@ -350,85 +348,89 @@ def create_payzapi_order(user_id, plan_key):
                 now.isoformat(),
                 expires.isoformat()
             ))
-
             con.commit()
 
-    return client_order_id, provider_order_id, data, expected_amoun
-
+    return (
+        client_order_id,
+        provider_order_id,
+        data,
+        expected_amount
+    )
 def show_payment(chat_id, client_order_id, data, amount, plan):
 
-    qr_image_url = data.get("qr_image_url")
     qr_data = data.get("qr_data")
+    payment_url = data.get("payment_url")
 
-    text = (
+    text_msg = (
         "💎 VIP STORE PAYMENT\n\n"
         f"📦 Plan: {plan['name']}\n"
-        f"📅 Duration: {plan['days']} Days\n"
-        f"💰 Amount: ₹{amount:.2f}\n\n"
-        "📱 Scan this QR using PhonePe, GPay or Paytm.\n\n"
-        f"🧾 Order ID: {client_order_id}\n\n"
-        "⏳ Payment automatically verify hovegi.\n"
-        "Please pay the exact amount shown."
+        f"💰 Amount: ₹{amount}\n"
+        f"🆔 Order ID: {client_order_id}\n\n"
+        "👇 Scan QR code to complete payment.\n"
+        "Payment complete hon ton baad bot "
+        "automatically verify karega."
     )
 
-    keyboard = InlineKeyboardMarkup()
+    if qr_data:
+        try:
+            if qr_data.startswith("data:image"):
+                import base64
+                import io
 
-    keyboard.add(
-        InlineKeyboardButton(
-            "🔍 CHECK PAYMENT",
-            callback_data=f"check_{client_order_id}"
-        ),
-        InlineKeyboardButton(
-            "❌ CANCEL",
-            callback_data=f"cancel_{client_order_id}"
-        )
-    )
+                image_data = qr_data.split(",", 1)[1]
+                photo = io.BytesIO(
+                    base64.b64decode(image_data)
+                )
+                photo.name = "payment_qr.png"
 
-    try:
-        if qr_image_url:
-            response = requests.get(
-                qr_image_url,
-                timeout=20
-            )
-            response.raise_for_status()
+                bot.send_photo(
+                    chat_id,
+                    photo=photo,
+                    caption=text_msg
+                )
 
-            bot.send_photo(
-                chat_id,
-                BytesIO(response.content),
-                caption=text,
-                reply_markup=keyboard
-            )
+            elif qr_data.startswith("http"):
+                bot.send_photo(
+                    chat_id,
+                    photo=qr_data,
+                    caption=text_msg
+                )
 
-        elif qr_data:
-            if qr_data.startswith("data:") and "," in qr_data:
-                qr_data = qr_data.split(",", 1)[1]
+            else:
+                import qrcode
+                import io
 
-            photo = BytesIO(base64.b64decode(qr_data))
-            photo.name = "payment_qr.png"
+                qr = qrcode.make(qr_data)
+                photo = io.BytesIO()
+                qr.save(photo, format="PNG")
+                photo.seek(0)
 
-            bot.send_photo(
-                chat_id,
-                photo,
-                caption=text,
-                reply_markup=keyboard
-            )
+                bot.send_photo(
+                    chat_id,
+                    photo=photo,
+                    caption=text_msg
+                )
 
-        else:
+        except Exception as e:
+            print("QR ERROR:", e)
+
             bot.send_message(
                 chat_id,
-                "❌ QR image unavailable. Please contact support."
+                text_msg + "\n\nQR display nahi hoya."
             )
 
-    except Exception as e:
-        logging.exception("QR display error: %s", e)
-
+    elif payment_url:
         bot.send_message(
             chat_id,
-            "❌ QR display failed. Please contact support."
+            text_msg + "\n\nPayment URL:\n" + payment_url
         )
 
-
-
+    else:
+        bot.send_message(
+            chat_id,
+            "❌ Payment QR unavailable. "
+            "Please contact support."
+        )
 
 
 # ==================================================
