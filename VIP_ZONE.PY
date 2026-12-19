@@ -830,11 +830,29 @@ def member_update(update):
 # ==================================================
 
 class HealthHandler(BaseHTTPRequestHandler):
+
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
         self.wfile.write(b"VIP STORE bot is running")
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length)
+
+            logging.info("Webhook received")
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"received": true}')
+
+        except Exception:
+            logging.exception("Webhook error")
+            self.send_response(500)
+            self.end_headers()
 
     def log_message(self, format, *args):
         return
@@ -845,7 +863,6 @@ def start_http_server():
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     logging.info("Health server running on port %s", port)
     server.serve_forever()
-
 
 # ==================================================
 # START BOT
