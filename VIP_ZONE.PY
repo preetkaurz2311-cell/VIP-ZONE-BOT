@@ -1,4 +1,3 @@
-
 import os
 import time
 import uuid
@@ -290,11 +289,8 @@ def create_payzapi_order(user_id, plan_key):
         timeout=30
     )
 
-    print("PAYZAPI STATUS:", response.status_code)
-print("PAYZAPI RESPONSE:", response.text)
-
-response.raise_for_status()
-data = response.json()
+    response.raise_for_status()
+    data = response.json()
 
     if not data.get("order_id"):
         raise ValueError(
@@ -311,7 +307,9 @@ data = response.json()
     )
 
     if expected_amount <= 0:
-        raise ValueError("Invalid payment amount")
+        raise ValueError(
+            "PayZapi ne invalid payment amount ditta."
+        )
 
     now = utc_now()
     expires = now + timedelta(
@@ -351,88 +349,75 @@ data = response.json()
                 now.isoformat(),
                 expires.isoformat()
             ))
+
             con.commit()
 
-    return (
-        client_order_id,
-        provider_order_id,
-        data,
-        expected_amount
-    )
-def show_payment(chat_id, client_order_id, data, amount, plan):
+    return client_order_id, provider_order_id, data, expected_amount
 
+
+def show_payment(chat_id, client_order_id, data, amount, plan):
     qr_data = data.get("qr_data")
     payment_url = data.get("payment_url")
 
-    text_msg = (
-        "💎 VIP STORE PAYMENT\n\n"
+    text = (
+        "💳 <b>VIP STORE PAYMENT</b>\n\n"
         f"📦 Plan: {plan['name']}\n"
-        f"💰 Amount: ₹{amount}\n"
-        f"🆔 Order ID: {client_order_id}\n\n"
-        "👇 Scan QR code to complete payment.\n"
-        "Payment complete hon ton baad bot "
-        "automatically verify karega."
+        f"📅 Duration: {plan['days']} Days\n"
+        f"💰 Pay exactly: ₹{amount:.2f}\n\n"
+        "📱 Scan QR using GPay / PhonePe / Paytm.\n"
+        "⚠️ Pay the exact amount shown above.\n\n"
+        f"🧾 Order ID:\n<code>{client_order_id}</code>\n\n"
+        "⏳ Waiting for payment confirmation.\n"
+        "Payment automatically check hovegi."
     )
+
+    keyboard = InlineKeyboardMarkup()
+    if payment_url:
+        keyboard.add(
+            InlineKeyboardButton("💳 PAY NOW", url=payment_url)
+        )
+    keyboard.add(
+        InlineKeyboardButton(
+            "🔍 CHECK PAYMENT",
+            callback_data=f"check_{client_order_id}"
+        ),
+        InlineKeyboardButton(
+            "❌ CANCEL",
+            callback_data=f"cancel_{client_order_id}"
+        )
+    )
+
+    sent = False
 
     if qr_data:
         try:
-            if qr_data.startswith("data:image"):
-                import base64
-                import io
+            if qr_data.startswith("data:") and "," in qr_data:
+                qr_data = qr_data.split(",", 1)[1]
 
-                image_data = qr_data.split(",", 1)[1]
-                photo = io.BytesIO(
-                    base64.b64decode(image_data)
-                )
-                photo.name = "payment_qr.png"
+            qr_bytes = base64.b64decode(qr_data)
+            photo = BytesIO(qr_bytes)
+            photo.name = "vip_payment_qr.png"
 
-                bot.send_photo(
-                    chat_id,
-                    photo=photo,
-                    caption=text_msg
-                )
-
-            elif qr_data.startswith("http"):
-                bot.send_photo(
-                    chat_id,
-                    photo=qr_data,
-                    caption=text_msg
-                )
-
-            else:
-                import qrcode
-                import io
-
-                qr = qrcode.make(qr_data)
-                photo = io.BytesIO()
-                qr.save(photo, format="PNG")
-                photo.seek(0)
-
-                bot.send_photo(
-                    chat_id,
-                    photo=photo,
-                    caption=text_msg
-                )
-
-        except Exception as e:
-            print("QR ERROR:", e)
-
-            bot.send_message(
+            bot.send_photo(
                 chat_id,
-                text_msg + "\n\nQR display nahi hoya."
+                photo,
+                caption=text,
+                reply_markup=keyboard
             )
+            sent = True
+        except Exception:
+            logging.exception("QR image send nahi hoi.")
 
-    elif payment_url:
+    if not sent:
         bot.send_message(
             chat_id,
-            text_msg + "\n\nPayment URL:\n" + payment_url
-        )
-
-    else:
-        bot.send_message(
-            chat_id,
-            "❌ Payment QR unavailable. "
-            "Please contact support."
+            text + (
+                "\n\nQR image available nahi. "
+                "PAY NOW button use karo."
+                if payment_url else
+                "\n\nPayment link vi available nahi. Support naal contact karo."
+            ),
+            reply_markup=keyboard
         )
 
 
