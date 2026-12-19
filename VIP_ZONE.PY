@@ -353,30 +353,26 @@ def create_payzapi_order(user_id, plan_key):
 
             con.commit()
 
-    return client_order_id, provider_order_id, data, expected_amount
-
+    return client_order_id, provider_order_id, data, expected_amoun
 
 def show_payment(chat_id, client_order_id, data, amount, plan):
+
+    qr_image_url = data.get("qr_image_url")
     qr_data = data.get("qr_data")
-    payment_url = data.get("payment_url")
 
     text = (
-        "💳 <b>VIP STORE PAYMENT</b>\n\n"
+        "💎 VIP STORE PAYMENT\n\n"
         f"📦 Plan: {plan['name']}\n"
         f"📅 Duration: {plan['days']} Days\n"
-        f"💰 Pay exactly: ₹{amount:.2f}\n\n"
-        "📱 Scan QR using GPay / PhonePe / Paytm.\n"
-        "⚠️ Pay the exact amount shown above.\n\n"
-        f"🧾 Order ID:\n<code>{client_order_id}</code>\n\n"
-        "⏳ Waiting for payment confirmation.\n"
-        "Payment automatically check hovegi."
+        f"💰 Amount: ₹{amount:.2f}\n\n"
+        "📱 Scan this QR using PhonePe, GPay or Paytm.\n\n"
+        f"🧾 Order ID: {client_order_id}\n\n"
+        "⏳ Payment automatically verify hovegi.\n"
+        "Please pay the exact amount shown."
     )
 
     keyboard = InlineKeyboardMarkup()
-    if payment_url:
-        keyboard.add(
-            InlineKeyboardButton("💳 PAY NOW", url=payment_url)
-        )
+
     keyboard.add(
         InlineKeyboardButton(
             "🔍 CHECK PAYMENT",
@@ -388,16 +384,27 @@ def show_payment(chat_id, client_order_id, data, amount, plan):
         )
     )
 
-    sent = False
+    try:
+        if qr_image_url:
+            response = requests.get(
+                qr_image_url,
+                timeout=20
+            )
+            response.raise_for_status()
 
-    if qr_data:
-        try:
+            bot.send_photo(
+                chat_id,
+                BytesIO(response.content),
+                caption=text,
+                reply_markup=keyboard
+            )
+
+        elif qr_data:
             if qr_data.startswith("data:") and "," in qr_data:
                 qr_data = qr_data.split(",", 1)[1]
 
-            qr_bytes = base64.b64decode(qr_data)
-            photo = BytesIO(qr_bytes)
-            photo.name = "vip_payment_qr.png"
+            photo = BytesIO(base64.b64decode(qr_data))
+            photo.name = "payment_qr.png"
 
             bot.send_photo(
                 chat_id,
@@ -405,21 +412,23 @@ def show_payment(chat_id, client_order_id, data, amount, plan):
                 caption=text,
                 reply_markup=keyboard
             )
-            sent = True
-        except Exception:
-            logging.exception("QR image send nahi hoi.")
 
-    if not sent:
+        else:
+            bot.send_message(
+                chat_id,
+                "❌ QR image unavailable. Please contact support."
+            )
+
+    except Exception as e:
+        logging.exception("QR display error: %s", e)
+
         bot.send_message(
             chat_id,
-            text + (
-                "\n\nQR image available nahi. "
-                "PAY NOW button use karo."
-                if payment_url else
-                "\n\nPayment link vi available nahi. Support naal contact karo."
-            ),
-            reply_markup=keyboard
+            "❌ QR display failed. Please contact support."
         )
+
+
+
 
 
 # ==================================================
