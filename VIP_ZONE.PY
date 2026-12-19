@@ -262,6 +262,33 @@ def cancel(message):
 # SELECT PLAN AND SHOW QR
 # ==========================================
 
+def select_plan(call):
+    user_id = call.from_user.id
+
+    plan_key = call.data.replace("plan_", "")
+
+    plans = {
+        "30": {"name": "Monthly", "price": 199, "days": 30},
+        "90": {"name": "3 Months", "price": 499, "days": 90},
+        "365": {"name": "Yearly", "price": 999, "days": 365}
+    }
+
+    if plan_key not in plans:
+        bot.answer_callback_query(call.id, "Invalid plan!")
+        return
+
+    plan = plans[plan_key]
+    bot.answer_callback_query(call.id)
+
+    bot.send_message(
+        user_id,
+        f"⚡ VIP STORE PAYMENT\n\n"
+        f"Plan: {plan['name']}\n"
+        f"Duration: {plan['days']} Days\n"
+        f"Amount: ₹{plan['price']}\n\n"
+        f"Payment gateway connection pending."
+    )
+
 # ==========================================
 # RECEIVE PAYMENT SCREENSHOT
 # ==========================================
