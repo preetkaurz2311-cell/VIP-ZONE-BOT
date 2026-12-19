@@ -17,7 +17,9 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 # ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN")
-
+PAYZAPI_API_KEY = os.getenv("PAYZAPI_API_KEY")
+PAYZAPI_BASE_URL = "https://payzapi.in/api/v1"
+PAYMENT_PROVIDER = "paytm"
 if not TOKEN:
     raise ValueError("BOT_TOKEN is missing!")
 
