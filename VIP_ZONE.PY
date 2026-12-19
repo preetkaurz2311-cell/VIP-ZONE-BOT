@@ -37,7 +37,7 @@ PLANS = {
     "monthly": {
         "name": "Monthly",
         "days": 30,
-        "price": 199
+        "price": 1
     },
     "three_months": {
         "name": "3 Months",
