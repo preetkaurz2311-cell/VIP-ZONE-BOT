@@ -292,10 +292,15 @@ def create_payzapi_order(user_id, plan_key):
     response.raise_for_status()
     data = response.json()
 
-    if not data.get("ok") or not data.get("order_id"):
-        raise ValueError(
-            f"PayZapi order create nahi hoya: {data}"
-        )
+    if not data.get("order_id"):
+    raise ValueError(
+        f"PayZapi order create nahi hoya: {data}"
+    )
+
+if data.get("status") != "pending":
+    raise ValueError(
+        f"Invalid PayZapi status: {data}"
+    )
 
     provider_order_id = str(data["order_id"])
     expected_amount = float(
