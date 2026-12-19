@@ -836,23 +836,82 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
         self.wfile.write(b"VIP STORE bot is running")
+def show_payment(chat_id, client_order_id, data, amount, plan):
 
-    def do_POST(self):
+    qr_data = data.get("qr_data")
+    payment_url = data.get("payment_url")
+
+    text_msg = (
+        "💎 VIP STORE PAYMENT\n\n"
+        f"📦 Plan: {plan['name']}\n"
+        f"💰 Amount: ₹{amount}\n"
+        f"🆔 Order ID: {client_order_id}\n\n"
+        "👇 Scan QR code to complete payment.\n"
+        "Payment complete hon ton baad bot "
+        "automatically verify karega."
+    )
+
+    if qr_data:
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
+            if qr_data.startswith("data:image"):
+                import base64
+                import io
 
-            logging.info("Webhook received")
+                image_data = qr_data.split(",", 1)[1]
+                photo = io.BytesIO(
+                    base64.b64decode(image_data)
+                )
+                photo.name = "payment_qr.png"
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"received": true}')
+                bot.send_photo(
+                    chat_id,
+                    photo=photo,
+                    caption=text_msg
+                )
 
-        except Exception:
-            logging.exception("Webhook error")
-            self.send_response(500)
-            self.end_headers()
+            elif qr_data.startswith("http"):
+                bot.send_photo(
+                    chat_id,
+                    photo=qr_data,
+                    caption=text_msg
+                )
+
+            else:
+                import qrcode
+                import io
+
+                qr = qrcode.make(qr_data)
+                photo = io.BytesIO()
+                qr.save(photo, format="PNG")
+                photo.seek(0)
+
+                bot.send_photo(
+                    chat_id,
+                    photo=photo,
+                    caption=text_msg
+                )
+
+        except Exception as e:
+            print("QR ERROR:", e)
+
+            bot.send_message(
+                chat_id,
+                text_msg + "\n\nQR display nahi hoya."
+            )
+
+    elif payment_url:
+        bot.send_message(
+            chat_id,
+            text_msg + "\n\nPayment URL:\n" + payment_url
+        )
+
+    else:
+        bot.send_message(
+            chat_id,
+            "❌ Payment QR unavailable. "
+            "Please contact support."
+        )
+
 
     def log_message(self, format, *args):
         return
