@@ -259,6 +259,7 @@ def show_my_plan(chat_id, user_id, message_id=None):
 # PAYZAPI API
 # ==================================================
 
+
 def payzapi_headers():
     return {
         "x-api-key": PAYZAPI_API_KEY,
@@ -291,20 +292,30 @@ def create_payzapi_order(user_id, plan_key):
 
     response.raise_for_status()
     data = response.json()
-if not data.get("order_id"): 
-    raise ValueError(
-        f"PayZapi order create nahi hoya: {data}"
-    )
+
+    if not data.get("order_id"):
+        raise ValueError(
+            f"PayZapi order create nahi hoya: {data}"
+        )
+
     provider_order_id = str(data["order_id"])
+
     expected_amount = float(
-        data.get("payable_amount", data.get("amount", plan["price"]))
+        data.get(
+            "payable_amount",
+            data.get("amount", plan["price"])
+        )
     )
 
     if expected_amount <= 0:
-        raise ValueError("PayZapi ne invalid payment amount ditta.")
+        raise ValueError(
+            "PayZapi ne invalid payment amount ditta."
+        )
 
     now = utc_now()
-    expires = now + timedelta(minutes=PAYMENT_EXPIRY_MINUTES)
+    expires = now + timedelta(
+        minutes=PAYMENT_EXPIRY_MINUTES
+    )
 
     with db_lock:
         with db_connect() as con:
@@ -339,6 +350,7 @@ if not data.get("order_id"):
                 now.isoformat(),
                 expires.isoformat()
             ))
+
             con.commit()
 
     return client_order_id, provider_order_id, data, expected_amount
