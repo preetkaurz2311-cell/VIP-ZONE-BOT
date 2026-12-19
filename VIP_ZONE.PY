@@ -290,8 +290,11 @@ def create_payzapi_order(user_id, plan_key):
         timeout=30
     )
 
-    response.raise_for_status()
-    data = response.json()
+    print("PAYZAPI STATUS:", response.status_code)
+print("PAYZAPI RESPONSE:", response.text)
+
+response.raise_for_status()
+data = response.json()
 
     if not data.get("order_id"):
         raise ValueError(
