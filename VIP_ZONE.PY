@@ -32,7 +32,7 @@ DEMO_URL = os.getenv("DEMO_URL", "https://t.me/+YbsAOLv2JJEwZGE1")
 SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/VIPSUPPORRTBOT")
 
 PLANS = {
-    "monthly": {"name": "1 Month", "price": 199, "days": 30},
+    "monthly": {"name": "1 Month", "price": 1, "days": 30},
     "three_months": {"name": "3 Months", "price": 499, "days": 90},
     "yearly": {"name": "12 Months", "price": 999, "days": 365},
 }
