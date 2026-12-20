@@ -86,6 +86,7 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'pending',
                 payment_url TEXT,
                 qr_data TEXT,
+                upi_link TEXT,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 invite_link TEXT,
@@ -112,6 +113,7 @@ def init_db():
             "admin_rejected": "INTEGER NOT NULL DEFAULT 0",
             "notified_expired": "INTEGER NOT NULL DEFAULT 0",
             "invite_link": "TEXT",
+            "upi_link": "TEXT",
         }
         for col, definition in additions.items():
             if col not in existing:
@@ -136,7 +138,7 @@ def update_order(order_id, **fields):
         "provider_order_id", "status", "payment_url", "qr_data", "qr_message_id",
         "screenshot_file_id", "screenshot_chat_id", "payment_verified",
         "admin_message_id", "admin_approved", "admin_rejected", "notified_expired",
-        "invite_link"
+        "invite_link", "upi_link"
     }
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
@@ -182,9 +184,9 @@ def support_keyboard():
 
 def plan_menu():
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("🎁 1 Month — ₹199", callback_data="plan:monthly"))
-    kb.row(InlineKeyboardButton("🎁 3 Months — ₹499", callback_data="plan:three_months"))
-    kb.row(InlineKeyboardButton("🎁 12 Months — ₹999", callback_data="plan:yearly"))
+    kb.row(InlineKeyboardButton("💎 1 Month — ₹199", callback_data="plan:monthly"))
+    kb.row(InlineKeyboardButton("💎 3 Months — ₹499", callback_data="plan:three_months"))
+    kb.row(InlineKeyboardButton("💎 12 Months — ₹999", callback_data="plan:yearly"))
     kb.row(InlineKeyboardButton("⬅️ Back", callback_data="home"))
     return kb
 
@@ -234,90 +236,142 @@ def payzapi_headers():
     }
 
 def create_payzapi_order(user_id, plan, client_order_id):
+    """
+    PayZapi documented contract:
+      POST /api/v1/create with x-api-key.
+      Response normally contains root-level order_id, amount,
+      payable_amount, payment_url, upi_link and qr_data.
+    """
     payload = {
-        "amount": plan["price"],
+        "amount": float(plan["price"]),
         "payment_provider": PAYMENT_PROVIDER,
         "client_order_id": client_order_id,
         "customer_name": f"Telegram User {user_id}",
         "description": f"VIP {plan['name']} subscription",
         "expiry_minutes": QR_EXPIRY_MINUTES
     }
+
     response = requests.post(
         f"{PAYZAPI_BASE_URL}/create",
         headers=payzapi_headers(),
         json=payload,
         timeout=25
     )
-    response.raise_for_status()
-    data = response.json()
-    if data.get("ok") is False:
-        raise RuntimeError(str(data))
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(
+            f"PayZapi returned non-JSON response (HTTP {response.status_code})."
+        )
+
+    if not response.ok:
+        raise RuntimeError(
+            f"PayZapi create failed: HTTP {response.status_code}: {str(data)[:700]}"
+        )
+    if not isinstance(data, dict) or data.get("ok") is False:
+        raise RuntimeError(f"PayZapi rejected create request: {str(data)[:700]}")
+
+    # Current PayZapi docs show root-level fields; also accept nested `data`.
     body = data.get("data") if isinstance(data.get("data"), dict) else data
+
     provider_id = body.get("order_id") or body.get("id")
-    payment_url = body.get("payment_url") or body.get("upi_url")
+    payment_url = body.get("payment_url")
+    upi_link = body.get("upi_link") or body.get("upi_url")
     qr_data = body.get("qr_data") or body.get("qr_code") or body.get("qr")
-    if not payment_url and not qr_data:
-        raise RuntimeError(f"PayZapi response did not contain payment_url/qr_data: {data}")
-    return provider_id, payment_url, qr_data, body
+
+    if not provider_id:
+        raise RuntimeError(f"PayZapi response missing order_id: {str(data)[:700]}")
+    if not (upi_link or qr_data or payment_url):
+        raise RuntimeError(
+            f"PayZapi response missing upi_link, qr_data and payment_url: {str(data)[:700]}"
+        )
+
+    # PayZapi can add a unique paise offset to payable_amount.
+    payable_amount = body.get("payable_amount", body.get("amount", plan["price"]))
+    try:
+        payable_amount = float(payable_amount)
+    except (TypeError, ValueError):
+        payable_amount = float(plan["price"])
+
+    return provider_id, payment_url, qr_data, upi_link, payable_amount
 
 def check_payzapi_order(order):
-    params = {}
-    if order["provider_order_id"]:
-        params["order_id"] = order["provider_order_id"]
-    else:
-        params["client_order_id"] = order["client_order_id"]
+    # PayZapi docs: GET /api/v1/check?order_id=<PayZapi order_id>
+    params = {"order_id": order["provider_order_id"] or order["client_order_id"]}
     response = requests.get(
         f"{PAYZAPI_BASE_URL}/check",
         headers=payzapi_headers(),
         params=params,
         timeout=20
     )
-    response.raise_for_status()
-    data = response.json()
-    body = data.get("data") if isinstance(data.get("data"), dict) else data
-    status = str(body.get("status", "")).lower()
-    amount = body.get("amount", body.get("paid_amount", body.get("payable_amount")))
-    paid = status in {"success", "successful", "paid", "completed", "captured"}
     try:
-        amount_ok = amount is not None and abs(float(amount) - float(order["expected_amount"])) < 0.01
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(
+            f"PayZapi check returned non-JSON response (HTTP {response.status_code})."
+        )
+    if not response.ok:
+        raise RuntimeError(
+            f"PayZapi check failed: HTTP {response.status_code}: {str(data)[:500]}"
+        )
+
+    body = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+    status = str(body.get("status", "")).strip().lower()
+    paid = status in {"completed", "paid", "success", "successful", "captured"}
+
+    # Prefer payable_amount because PayZapi may add a unique paise offset.
+    amount = body.get("payable_amount", body.get("amount", body.get("paid_amount")))
+    try:
+        amount_ok = (
+            amount is not None
+            and abs(float(amount) - float(order["expected_amount"])) < 0.01
+        )
     except (TypeError, ValueError):
         amount_ok = False
+
     return bool(data.get("ok", True) and paid and amount_ok), data
 
-# ============================================================
-# QR IMAGE
-# ============================================================
+def make_qr_photo(qr_data, payment_url, upi_link=None):
+    """
+    Prefer PayZapi's UPI deep-link and generate a fresh PNG locally.
+    This prevents malformed provider image data from reaching Telegram.
+    """
+    import qrcode
+    from PIL import Image
 
-def make_qr_photo(qr_data, payment_url):
-    content = qr_data or payment_url
-    if not content:
-        raise RuntimeError("Payment QR data missing.")
-    if isinstance(content, str) and content.startswith("data:image"):
-        content = content.split(",", 1)[1]
-        raw = base64.b64decode(content)
-        return io.BytesIO(raw)
-    if isinstance(content, str) and len(content) > 150 and not content.startswith(("http://", "https://")):
+    # A UPI deep-link is best for direct UPI payment. A hosted checkout URL
+    # is the fallback if the provider did not return a UPI link.
+    qr_content = upi_link or payment_url
+
+    # If neither link exists, validate and normalize PayZapi's image data URL.
+    if not qr_content and isinstance(qr_data, str) and qr_data.startswith("data:image"):
         try:
-            raw = base64.b64decode(content)
-            if raw[:3] == b"\xff\xd8\xff" or raw.startswith(b"\x89PNG"):
-                return io.BytesIO(raw)
-        except Exception:
-            pass
-    if isinstance(content, str) and content.startswith(("http://", "https://")):
-        r = requests.get(content, timeout=20)
-        r.raise_for_status()
-        return io.BytesIO(r.content)
+            encoded = qr_data.split(",", 1)[1]
+            raw = base64.b64decode(encoded, validate=True)
+            image = Image.open(io.BytesIO(raw)).convert("RGB")
+            image.load()
+            stream = io.BytesIO()
+            image.save(stream, format="PNG")
+            stream.seek(0)
+            stream.name = "payment_qr.png"
+            return stream
+        except Exception as exc:
+            raise RuntimeError(f"PayZapi returned invalid QR image data: {exc}")
 
-    # If PayZapi returns a UPI payment string or URL, generate a QR locally.
-    try:
-        import qrcode
-        image = qrcode.make(content)
-        stream = io.BytesIO()
-        image.save(stream, format="PNG")
-        stream.seek(0)
-        return stream
-    except ImportError:
-        raise RuntimeError("QR data is text. Install qrcode[pil] from requirements.txt.")
+    if not qr_content and qr_data:
+        # Support a raw UPI URI returned directly in qr_data.
+        if isinstance(qr_data, str) and qr_data.startswith(("upi://", "http://", "https://")):
+            qr_content = qr_data
+
+    if not qr_content:
+        raise RuntimeError("PayZapi did not return a usable UPI link, QR image or checkout URL.")
+
+    image = qrcode.make(qr_content)
+    stream = io.BytesIO()
+    image.save(stream, format="PNG")
+    stream.seek(0)
+    stream.name = "payment_qr.png"
+    return stream
 
 def delete_qr_message(chat_id, message_id):
     if not message_id:
@@ -337,19 +391,21 @@ def create_order_for_user(user_id, plan_key):
     created = now_utc()
     expires = created + timedelta(minutes=QR_EXPIRY_MINUTES)
 
-    provider_id, payment_url, qr_data, raw = create_payzapi_order(user_id, plan, order_id)
+    provider_id, payment_url, qr_data, upi_link, payable_amount = create_payzapi_order(
+        user_id, plan, order_id
+    )
 
     with db_lock:
         conn = db_connect()
         conn.execute("""
             INSERT INTO payment_orders
             (client_order_id, provider_order_id, user_id, plan_key, plan_name,
-             price, expected_amount, days, status, payment_url, qr_data,
+             price, expected_amount, days, status, payment_url, qr_data, upi_link,
              created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
         """, (
             order_id, provider_id, user_id, plan_key, plan["name"],
-            plan["price"], plan["price"], plan["days"], payment_url, qr_data,
+            plan["price"], payable_amount, plan["days"], payment_url, qr_data, upi_link,
             dt_string(created), dt_string(expires)
         ))
         conn.commit()
@@ -365,12 +421,14 @@ def show_order_qr(chat_id, order_id):
     if now_utc() >= expires:
         expire_order(order_id, notify=True)
         return
-    qr_photo = make_qr_photo(order["qr_data"], order["payment_url"])
+    qr_photo = make_qr_photo(
+        order["qr_data"], order["payment_url"], order["upi_link"]
+    )
     remaining = max(0, int((expires - now_utc()).total_seconds()))
     caption = (
         "💳 *Complete your UPI payment*\n\n"
         f"📦 Plan: {order['plan_name']}\n"
-        f"💰 Amount: ₹{order['expected_amount']:.0f}\n"
+        f"💰 Amount to pay: ₹{order['expected_amount']:.2f}\n"
         f"🧾 Order ID: `{order_id}`\n"
         f"⏳ QR expires in: {remaining // 60}:{remaining % 60:02d}\n\n"
         "After paying, send your payment screenshot here.\n"
@@ -536,17 +594,26 @@ def plan_callback(call):
     plan_key = call.data.split(":", 1)[1]
     if plan_key not in PLANS:
         return
-    bot.send_message(call.message.chat.id, "⏳ Generating your secure payment QR...")
+    loading_message = bot.send_message(
+        call.message.chat.id,
+        "⏳ Generating your secure payment QR..."
+    )
     try:
         order_id = create_order_for_user(call.from_user.id, plan_key)
         show_order_qr(call.message.chat.id, order_id)
     except Exception as exc:
-        log.exception("Order creation failed")
+        log.exception("Order creation failed (PayZapi create or QR preparation)")
         bot.send_message(
             call.message.chat.id,
             "❌ QR generate nahi ho sakya. Thodi der baad try karo ya support naal contact karo.",
             reply_markup=support_keyboard()
         )
+    finally:
+        # Remove the temporary loading message after QR creation succeeds or fails.
+        try:
+            bot.delete_message(call.message.chat.id, loading_message.message_id)
+        except Exception as delete_exc:
+            log.info("Could not delete QR loading message: %s", delete_exc)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("check:"))
 def check_callback(call):
