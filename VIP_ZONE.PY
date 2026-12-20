@@ -1,40 +1,39 @@
 import os
+import re
 import time
 import uuid
 import base64
 import sqlite3
-import logging
 import threading
-import math
-
-from io import BytesIO
-from contextlib import closing
+import logging
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 import requests
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton
+)
 
-
-# ==================================================
+# =====================================================
 # CONFIGURATION
-# ==================================================
+# =====================================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-PAYZAPI_API_KEY = os.getenv("PAYZAPI_API_KEY")
-
-PAYZAPI_BASE_URL = "https://payzapi.in/api/v1"
-PAYMENT_PROVIDER = "paytm"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+PAYZAPI_API_KEY = os.getenv("PAYZAPI_API_KEY", "")
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8280336928"))
 VIP_GROUP_ID = int(os.getenv("VIP_GROUP_ID", "-1004441232280"))
 
 DB_PATH = os.getenv("DB_PATH", "subscriptions.db")
 
+PAYZAPI_BASE = "https://payzapi.in/api/v1"
+PAYMENT_PROVIDER = "paytm"
+
 PAYMENT_EXPIRY_MINUTES = 5
 PAYMENT_CHECK_INTERVAL = 10
-COUNTDOWN_INTERVAL = 30
 
 DEMO_LINK = "https://t.me/+YbsAOLv2JJEwZGE1"
 SUPPORT_LINK = "https://t.me/VIPSUPPORRTBOT"
@@ -42,185 +41,178 @@ SUPPORT_LINK = "https://t.me/VIPSUPPORRTBOT"
 PLANS = {
     "monthly": {
         "name": "Monthly",
-        "days": 30,
-        "price": 199
+        "price": 199,
+        "days": 30
     },
     "three_months": {
         "name": "3 Months",
-        "days": 90,
-        "price": 499
+        "price": 499,
+        "days": 90
     },
     "yearly": {
-        "name": "Yearly",
-        "days": 365,
-        "price": 999
+        "name": "12 Months",
+        "price": 999,
+        "days": 365
     }
 }
 
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN missing!")
-
-if not PAYZAPI_API_KEY:
-    raise ValueError("PAYZAPI_API_KEY missing!")
+if not BOT_TOKEN or not PAYZAPI_API_KEY:
+    raise RuntimeError("BOT_TOKEN and PAYZAPI_API_KEY are required.")
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
-
-db_lock = threading.RLock()
-payment_lock = threading.RLock()
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s"
 )
 
+payment_lock = threading.RLock()
 
-# ==================================================
+
+# =====================================================
 # DATABASE
-# ==================================================
+# =====================================================
 
-def db_connect():
-    con = sqlite3.connect(DB_PATH, timeout=30)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=30000")
-    return con
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
 
 
-def add_column(con, table, column, definition):
-    columns = [
+def columns(conn, table):
+    return {
         row["name"]
-        for row in con.execute(
+        for row in conn.execute(
             f"PRAGMA table_info({table})"
         ).fetchall()
-    ]
+    }
 
-    if column not in columns:
-        con.execute(
-            f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+
+def add_column(conn, table, name, definition):
+    if name not in columns(conn, table):
+        conn.execute(
+            f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
         )
 
 
 def init_db():
-    os.makedirs(
-        os.path.dirname(os.path.abspath(DB_PATH)),
-        exist_ok=True
-    )
-
-    with closing(db_connect()) as con:
-
-        con.execute("""
+    with db() as conn:
+        # Existing subscription table is preserved.
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS auto_subscriptions (
                 user_id INTEGER PRIMARY KEY,
-                plan TEXT NOT NULL,
-                expires_at TEXT NOT NULL
+                plan TEXT,
+                expires_at TEXT
             )
         """)
 
-        con.execute("""
+        # Existing payment table is preserved.
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS payment_orders (
                 client_order_id TEXT PRIMARY KEY,
                 provider_order_id TEXT UNIQUE,
-                user_id INTEGER NOT NULL,
-                plan_key TEXT NOT NULL,
-                plan_name TEXT NOT NULL,
-                price INTEGER NOT NULL,
-                expected_amount REAL NOT NULL,
-                days INTEGER NOT NULL,
-                status TEXT NOT NULL,
+                user_id INTEGER,
+                plan_key TEXT,
+                plan_name TEXT,
+                price REAL,
+                expected_amount REAL,
+                days INTEGER,
+                status TEXT,
                 payment_url TEXT,
                 qr_data TEXT,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
+                created_at TEXT,
+                expires_at TEXT,
                 invite_link TEXT
             )
         """)
 
-        # Migration for existing database
+        # Add new fields without deleting old records.
+        additions = {
+            "qr_message_id": "INTEGER",
+            "screenshot_file_id": "TEXT",
+            "screenshot_submitted": "INTEGER DEFAULT 0",
+            "payment_verified": "INTEGER DEFAULT 0",
+            "admin_approved": "INTEGER DEFAULT 0",
+            "admin_notified": "INTEGER DEFAULT 0",
+            "expiry_notified": "INTEGER DEFAULT 0",
+            "invite_sent": "INTEGER DEFAULT 0"
+        }
 
-        add_column(
-            con, "payment_orders",
-            "qr_message_id", "INTEGER"
-        )
+        for name, definition in additions.items():
+            add_column(conn, "payment_orders", name, definition)
 
-        add_column(
-            con, "payment_orders",
-            "screenshot_file_id", "TEXT"
-        )
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_orders_user
+            ON payment_orders(user_id)
+        """)
 
-        add_column(
-            con, "payment_orders",
-            "screenshot_submitted",
-            "INTEGER NOT NULL DEFAULT 0"
-        )
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_orders_status
+            ON payment_orders(status)
+        """)
 
-        add_column(
-            con, "payment_orders",
-            "payment_verified",
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-
-        add_column(
-            con, "payment_orders",
-            "admin_approved",
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-
-        add_column(
-            con, "payment_orders",
-            "admin_notified",
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-
-        add_column(
-            con, "payment_orders",
-            "last_countdown_bucket", "INTEGER"
-        )
-
-        add_column(
-            con, "payment_orders",
-            "expiry_notified",
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-
-        con.commit()
+    logging.info("Database initialized: %s", DB_PATH)
 
 
-def utc_now():
+# =====================================================
+# HELPERS
+# =====================================================
+
+def now_utc():
     return datetime.now(timezone.utc)
 
 
+def iso(dt):
+    return dt.isoformat()
+
+
 def parse_date(value):
+    if not value:
+        return None
+
     try:
-        return datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
     except Exception:
         return None
 
 
-def get_order(client_order_id):
-    with closing(db_connect()) as con:
-        return con.execute(
+def get_order(order_id):
+    with db() as conn:
+        row = conn.execute(
             "SELECT * FROM payment_orders WHERE client_order_id=?",
-            (client_order_id,)
+            (order_id,)
         ).fetchone()
+        return dict(row) if row else None
 
 
-# ==================================================
-# TELEGRAM MENUS
-# ==================================================
+def get_user_subscription(user_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM auto_subscriptions WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        return dict(row) if row else None
 
-def main_menu(chat_id, message_id=None):
 
-    text = (
-        "🔥 <b>WELCOME TO VIP STORE</b> 🔥\n\n"
-        "Welcome! We're glad to have you here.\n\n"
-        "✨ Explore our subscription plans.\n"
-        "🎯 Check out the demo.\n"
-        "⚡ Get support whenever you need assistance.\n\n"
-        "👇 Select an option below:"
+def support_keyboard():
+    kb = InlineKeyboardMarkup()
+    kb.add(
+        InlineKeyboardButton(
+            "💬 CONTACT SUPPORT",
+            url=SUPPORT_LINK
+        )
     )
+    return kb
 
-    keyboard = InlineKeyboardMarkup(row_width=1)
 
-    keyboard.add(
+def main_keyboard():
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
         InlineKeyboardButton(
             "🛒 But Now (UPI)",
             callback_data="buy"
@@ -238,603 +230,508 @@ def main_menu(chat_id, message_id=None):
             url=SUPPORT_LINK
         )
     )
-
-    if message_id:
-        try:
-            bot.edit_message_text(
-                text,
-                chat_id,
-                message_id,
-                reply_markup=keyboard
-            )
-            return
-        except Exception:
-            pass
-
-    bot.send_message(
-        chat_id,
-        text,
-        reply_markup=keyboard
-    )
+    return kb
 
 
-def plans_menu(chat_id, message_id=None):
+def plans_keyboard():
+    kb = InlineKeyboardMarkup(row_width=1)
 
-    text = (
-        "⚡ <b>Vip</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🔒 Choose your Vip plan and step into exclusive content ✔️\n\n"
-        "💎 1 Month — ₹199\n"
-        "💎 3 Months — ₹499 (₹166/m 16%) cheaper\n"
-        "💎 12 Months — ₹999 (₹83/m 58%) cheaper\n\n"
-        "💎 Access our premium video collection\n"
-        "⚡️ Instant activation after admin approval\n"
-        "🔒 Upgrade now and enjoy a true Vip experience."
-    )
-
-    keyboard = InlineKeyboardMarkup()
-
-    keyboard.row(
+    kb.add(
         InlineKeyboardButton(
-            "🎁 Monthly ₹199",
-            callback_data="monthly"
-        )
-    )
-
-    keyboard.row(
+            "💎 1 Month — ₹199",
+            callback_data="plan_monthly"
+        ),
         InlineKeyboardButton(
-            "🎁 3 Months ₹499",
-            callback_data="three_months"
-        )
-    )
-
-    keyboard.row(
+            "💎 3 Months — ₹499",
+            callback_data="plan_three_months"
+        ),
         InlineKeyboardButton(
-            "🎁 Yearly ₹999",
-            callback_data="yearly"
-        )
-    )
-
-    keyboard.row(
+            "💎 12 Months — ₹999",
+            callback_data="plan_yearly"
+        ),
         InlineKeyboardButton(
             "⬅️ Back",
             callback_data="home"
         )
     )
+    return kb
 
-    if message_id:
-        try:
-            bot.edit_message_text(
-                text,
-                chat_id,
-                message_id,
-                reply_markup=keyboard
-            )
-            return
-        except Exception:
-            pass
-
-    bot.send_message(
-        chat_id,
-        text,
-        reply_markup=keyboard
-    )
-
-
-# ==================================================
-# MY PLAN
-# ==================================================
-
-def show_my_plan(chat_id, user_id, message_id=None):
-
-    with closing(db_connect()) as con:
-        sub = con.execute(
-            "SELECT * FROM auto_subscriptions WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
-
-    if sub:
-        expiry = parse_date(sub["expires_at"])
-
-        if expiry and expiry > utc_now():
-
-            text = (
-                "📋 <b>MY PLAN</b>\n\n"
-                f"✅ Plan: {sub['plan']}\n"
-                f"📅 Expiry: {expiry.strftime('%d-%m-%Y %H:%M UTC')}\n\n"
-                "Your VIP subscription is active."
-            )
-
-        else:
-
-            text = (
-                "📋 <b>MY PLAN</b>\n\n"
-                "❌ Your subscription has expired.\n"
-                "Purchase a new plan to get access!"
-            )
-
-    else:
-
-        text = (
-            "📋 <b>MY PLAN</b>\n\n"
-            "❌ No active plan found.\n"
-            "Purchase a plan to get access!"
-        )
-
-    keyboard = InlineKeyboardMarkup()
-
-    keyboard.add(
-        InlineKeyboardButton(
-            "⬅️ Back",
-            callback_data="home"
-        )
-    )
-
-    if message_id:
-        try:
-            bot.edit_message_text(
-                text,
-                chat_id,
-                message_id,
-                reply_markup=keyboard
-            )
-            return
-        except Exception:
-            pass
-
-    bot.send_message(
-        chat_id,
-        text,
-        reply_markup=keyboard
-    )
-
-
-# ==================================================
-# PAYZAPI
-# ==================================================
-
-def payzapi_headers():
-    return {
-        "x-api-key": PAYZAPI_API_KEY,
-        "Content-Type": "application/json"
-    }
-
-
-def create_payzapi_order(user_id, plan_key):
-
-    plan = PLANS[plan_key]
-
-    client_order_id = (
-        f"VIP-{user_id}-{int(time.time())}-"
-        f"{uuid.uuid4().hex[:8]}"
-    )
-
-    payload = {
-        "amount": plan["price"],
-        "payment_provider": PAYMENT_PROVIDER,
-        "client_order_id": client_order_id,
-        "customer_name": f"VIP User {user_id}",
-        "description": f"VIP STORE - {plan['name']}",
-        "expiry_minutes": PAYMENT_EXPIRY_MINUTES
-    }
-
-    response = requests.post(
-        f"{PAYZAPI_BASE_URL}/create",
-        json=payload,
-        headers=payzapi_headers(),
-        timeout=30
-    )
-
-    response.raise_for_status()
-
-    data = response.json()
-
-    if not data.get("order_id"):
-        raise ValueError(
-            f"PayZapi order error: {data}"
-        )
-
-    provider_order_id = str(data["order_id"])
-
-    expected_amount = float(
-        data.get(
-            "payable_amount",
-            data.get("amount", plan["price"])
-        )
-    )
-
-    if expected_amount <= 0:
-        raise ValueError("Invalid payment amount")
-
-    now = utc_now()
-
-    expires = now + timedelta(
-        minutes=PAYMENT_EXPIRY_MINUTES
-    )
-
-    with db_lock:
-        with closing(db_connect()) as con:
-
-            con.execute("""
-                INSERT INTO payment_orders (
-                    client_order_id,
-                    provider_order_id,
-                    user_id,
-                    plan_key,
-                    plan_name,
-                    price,
-                    expected_amount,
-                    days,
-                    status,
-                    payment_url,
-                    qr_data,
-                    created_at,
-                    expires_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                client_order_id,
-                provider_order_id,
-                user_id,
-                plan_key,
-                plan["name"],
-                plan["price"],
-                expected_amount,
-                plan["days"],
-                "pending",
-                data.get("payment_url"),
-                data.get("qr_data"),
-                now.isoformat(),
-                expires.isoformat()
-            ))
-
-            con.commit()
-
-    return client_order_id
-
-
-# ==================================================
-# PAYMENT QR
-# ==================================================
 
 def payment_keyboard(order_id):
-
-    keyboard = InlineKeyboardMarkup()
-
-    keyboard.row(
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
         InlineKeyboardButton(
             "🔍 CHECK PAYMENT",
             callback_data=f"check_{order_id}"
-        )
-    )
-
-    keyboard.row(
+        ),
         InlineKeyboardButton(
             "💬 CONTACT SUPPORT",
             url=SUPPORT_LINK
         )
     )
+    return kb
 
-    return keyboard
+
+def qr_again_keyboard(order_id):
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton(
+            "🔄 SHOW QR AGAIN",
+            callback_data=f"showqr_{order_id}"
+        ),
+        InlineKeyboardButton(
+            "💬 CONTACT SUPPORT",
+            url=SUPPORT_LINK
+        )
+    )
+    return kb
+
+
+def expired_keyboard():
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton(
+            "🆕 GENERATE NEW QR",
+            callback_data="buy"
+        ),
+        InlineKeyboardButton(
+            "💬 CONTACT SUPPORT",
+            url=SUPPORT_LINK
+        )
+    )
+    return kb
+
+
+def format_remaining(order):
+    expiry = parse_date(order["expires_at"])
+    if not expiry:
+        return "00:00"
+
+    seconds = max(
+        0,
+        int((expiry - now_utc()).total_seconds())
+    )
+
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes:02d}:{seconds:02d}"
 
 
 def payment_caption(order):
-
-    expiry = parse_date(order["expires_at"])
-
-    remaining = 0
-
-    if expiry:
-        remaining = max(
-            0,
-            int((expiry - utc_now()).total_seconds())
-        )
-
-    minutes = remaining // 60
-    seconds = remaining % 60
-
     return (
         "📍 <b>Pay & Buy Plan</b>\n\n"
-        f"📦 Plan: {order['plan_name']}\n"
-        f"⏳ Duration: {order['days']} days\n"
-        f"💰 Amount: ₹{order['expected_amount']:.2f}\n\n"
+        f"📦 Plan: <b>{order['plan_name']}</b>\n"
+        f"⏳ Duration: <b>{order['days']} days</b>\n"
+        f"💰 Amount: <b>₹{order['expected_amount']:.0f}</b>\n\n"
         "ℹ️ <b>How to Pay:</b>\n"
-        "📱 Scan the QR above with any UPI app "
+        "📱 Scan the QR with any UPI app "
         "(GPay, PhonePe, Paytm…)\n"
         "📹 On this phone? Screenshot the QR, "
-        "then use Scan from gallery\n"
-        f"⚠️ Pay exactly ₹{order['expected_amount']:.2f}, "
-        "don't change the amount\n\n"
+        "then use Scan from gallery.\n"
+        f"⚠️ Pay exactly ₹{order['expected_amount']:.0f}.\n\n"
         "🛡 Payment is checked automatically.\n"
         "👨‍💼 Admin approval is required for VIP access.\n\n"
         f"📋 Order ID: <code>{order['client_order_id']}</code>\n\n"
-        "⏳ Waiting for payment...\n\n"
-        f"⏳ Expires in: <b>{minutes:02d}:{seconds:02d}</b>"
+        "⏳ Waiting for payment...\n"
+        f"⏳ Expires in: <b>{format_remaining(order)}</b>"
+    )
+
+
+# =====================================================
+# PAYZAPI
+# =====================================================
+
+def payzapi_headers():
+    # If your original PayZapi code uses another auth
+    # header, change this function to match it.
+    return {
+        "Authorization": f"Bearer {PAYZAPI_API_KEY}",
+        "Content-Type": "application/json"
+    }
+
+
+def create_payzapi_order(amount, client_order_id, user_id, plan_name):
+    url = f"{PAYZAPI_BASE}/create"
+
+    payload = {
+        "amount": amount,
+        "payment_provider": PAYMENT_PROVIDER,
+        "client_order_id": client_order_id,
+        "customer_name": str(user_id),
+        "description": f"VIP {plan_name}",
+        "expiry_minutes": PAYMENT_EXPIRY_MINUTES
+    }
+
+    response = requests.post(
+        url,
+        json=payload,
+        headers=payzapi_headers(),
+        timeout=25
+    )
+
+    response.raise_for_status()
+    result = response.json()
+
+    if not result.get("ok", True):
+        raise RuntimeError(
+            result.get("message", "PayZapi create failed")
+        )
+
+    data = result.get("data", result)
+
+    provider_order_id = (
+        data.get("order_id")
+        or data.get("provider_order_id")
+    )
+
+    qr_data = data.get("qr_data")
+    payment_url = data.get("payment_url")
+
+    if not provider_order_id:
+        raise RuntimeError("PayZapi did not return order_id.")
+
+    if not qr_data and not payment_url:
+        raise RuntimeError("PayZapi did not return QR data.")
+
+    return {
+        "provider_order_id": provider_order_id,
+        "qr_data": qr_data,
+        "payment_url": payment_url,
+        "amount": data.get("payable_amount", data.get("amount", amount))
+    }
+
+
+def check_payzapi_order(provider_order_id):
+    response = requests.get(
+        f"{PAYZAPI_BASE}/check",
+        params={"order_id": provider_order_id},
+        headers=payzapi_headers(),
+        timeout=20
+    )
+
+    response.raise_for_status()
+    result = response.json()
+
+    data = result.get("data", result)
+
+    if not result.get("ok", True):
+        return None
+
+    return data
+
+
+# =====================================================
+# QR IMAGE
+# =====================================================
+
+def qr_to_photo(qr_data, payment_url=None):
+    if not qr_data:
+        qr_data = payment_url
+
+    if not qr_data:
+        raise ValueError("QR data missing.")
+
+    if isinstance(qr_data, str):
+        if qr_data.startswith("data:image"):
+            qr_data = qr_data.split(",", 1)[1]
+
+        if qr_data.startswith("http://") or qr_data.startswith("https://"):
+            response = requests.get(qr_data, timeout=20)
+            response.raise_for_status()
+            return BytesIO(response.content)
+
+        try:
+            image_bytes = base64.b64decode(qr_data)
+            if image_bytes:
+                return BytesIO(image_bytes)
+        except Exception:
+            pass
+
+    raise ValueError(
+        "Unsupported QR format. Check PayZapi qr_data response."
     )
 
 
 def delete_qr_message(order):
+    message_id = order.get("qr_message_id")
+    if not message_id:
+        return
 
-    message_id = order["qr_message_id"]
+    try:
+        bot.delete_message(
+            order["user_id"],
+            message_id
+        )
+    except Exception:
+        logging.info("QR message already deleted or unavailable.")
 
-    if message_id:
-        try:
-            bot.delete_message(
-                order["user_id"],
-                message_id
-            )
-        except Exception:
-            logging.info("QR message already deleted.")
-
-        with closing(db_connect()) as con:
-            con.execute("""
-                UPDATE payment_orders
-                SET qr_message_id=NULL
-                WHERE client_order_id=?
-            """, (order["client_order_id"],))
-
-            con.commit()
+    with db() as conn:
+        conn.execute("""
+            UPDATE payment_orders
+            SET qr_message_id=NULL
+            WHERE client_order_id=?
+        """, (order["client_order_id"],))
 
 
-def show_payment(chat_id, order_id):
-
+def show_payment(order_id, user_id):
     order = get_order(order_id)
 
-    if not order:
+    if not order or order["user_id"] != user_id:
         return
 
     if order["status"] != "pending":
         bot.send_message(
-            chat_id,
-            "❌ This payment order is no longer active."
+            user_id,
+            "This payment QR is no longer active."
         )
         return
 
     expiry = parse_date(order["expires_at"])
-
-    if not expiry or utc_now() >= expiry:
+    if not expiry or expiry <= now_utc():
         expire_order(order_id)
         return
 
-    qr_data = order["qr_data"]
-
-    if not qr_data:
-        bot.send_message(
-            chat_id,
-            "⚠️ QR code is unavailable. Please contact support."
-        )
-        return
-
     try:
+        photo = qr_to_photo(
+            order["qr_data"],
+            order["payment_url"]
+        )
+        photo.seek(0)
 
-        if qr_data.startswith("data:") and "," in qr_data:
-            qr_data = qr_data.split(",", 1)[1]
-
-        qr_bytes = base64.b64decode(qr_data)
-
-        photo = BytesIO(qr_bytes)
-        photo.name = "vip_payment_qr.png"
-
-        sent = bot.send_photo(
-            chat_id,
+        message = bot.send_photo(
+            user_id,
             photo,
             caption=payment_caption(order),
             reply_markup=payment_keyboard(order_id)
         )
 
-        bucket = math.ceil(
-            PAYMENT_EXPIRY_MINUTES * 60 / COUNTDOWN_INTERVAL
-        )
-
-        with closing(db_connect()) as con:
-
-            con.execute("""
+        with db() as conn:
+            conn.execute("""
                 UPDATE payment_orders
-                SET qr_message_id=?,
-                    last_countdown_bucket=?
+                SET qr_message_id=?
                 WHERE client_order_id=?
-            """, (
-                sent.message_id,
-                bucket,
-                order_id
-            ))
+            """, (message.message_id, order_id))
 
-            con.commit()
-
-    except Exception:
-
-        logging.exception("QR send error")
-
+    except Exception as exc:
+        logging.exception("QR display error: %s", exc)
         bot.send_message(
-            chat_id,
-            "⚠️ QR image could not be displayed. "
-            "Please contact support."
+            user_id,
+            "❌ QR display failed. Please contact support.",
+            reply_markup=support_keyboard()
         )
 
 
-# ==================================================
-# EXPIRED ORDER
-# ==================================================
+# =====================================================
+# CREATE ORDER
+# =====================================================
+
+def create_order(user_id, plan_key):
+    plan = PLANS[plan_key]
+
+    client_order_id = (
+        "PTM" + uuid.uuid4().hex[:14].upper()
+    )
+
+    created = now_utc()
+    expires = created + timedelta(
+        minutes=PAYMENT_EXPIRY_MINUTES
+    )
+
+    result = create_payzapi_order(
+        plan["price"],
+        client_order_id,
+        user_id,
+        plan["name"]
+    )
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO payment_orders (
+                client_order_id,
+                provider_order_id,
+                user_id,
+                plan_key,
+                plan_name,
+                price,
+                expected_amount,
+                days,
+                status,
+                payment_url,
+                qr_data,
+                created_at,
+                expires_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            client_order_id,
+            result["provider_order_id"],
+            user_id,
+            plan_key,
+            plan["name"],
+            plan["price"],
+            result["amount"],
+            plan["days"],
+            "pending",
+            result["payment_url"],
+            result["qr_data"],
+            iso(created),
+            iso(expires)
+        ))
+
+    show_payment(client_order_id, user_id)
+
+
+# =====================================================
+# EXPIRE ORDER
+# =====================================================
 
 def expire_order(order_id):
-
     order = get_order(order_id)
 
-    if not order:
+    if not order or order["status"] != "pending":
         return
 
-    with db_lock:
-        with closing(db_connect()) as con:
-
-            cursor = con.execute("""
-                UPDATE payment_orders
-                SET status='expired',
-                    expiry_notified=1
-                WHERE client_order_id=?
-                AND status='pending'
-                AND expiry_notified=0
-            """, (order_id,))
-
-            con.commit()
-
-            changed = cursor.rowcount
-
-    if not changed:
+    expiry = parse_date(order["expires_at"])
+    if expiry and expiry > now_utc():
         return
+
+    with db() as conn:
+        conn.execute("""
+            UPDATE payment_orders
+            SET status='expired'
+            WHERE client_order_id=? AND status='pending'
+        """, (order_id,))
 
     delete_qr_message(order)
 
-    keyboard = InlineKeyboardMarkup()
+    order = get_order(order_id)
+    if order and not order["expiry_notified"]:
+        with db() as conn:
+            conn.execute("""
+                UPDATE payment_orders
+                SET expiry_notified=1
+                WHERE client_order_id=?
+            """, (order_id,))
 
-    keyboard.row(
-        InlineKeyboardButton(
-            "🔄 GENERATE NEW QR",
-            callback_data=f"new_{order_id}"
-        )
-    )
-
-    keyboard.row(
-        InlineKeyboardButton(
-            "💬 CONTACT SUPPORT",
-            url=SUPPORT_LINK
-        )
-    )
-
-    bot.send_message(
-        order["user_id"],
-        "⌛ <b>PAYMENT QR EXPIRED</b>\n\n"
-        "Sorry! Your payment QR code has expired.\n\n"
-        f"📦 Plan: {order['plan_name']}\n"
-        f"💰 Amount: ₹{order['expected_amount']:.2f}\n"
-        f"📋 Order ID: <code>{order_id}</code>\n"
-        "⏳ Validity: 5 Minutes\n\n"
-        "Please generate a new payment QR to continue.",
-        reply_markup=keyboard
-    )
+        try:
+            bot.send_message(
+                order["user_id"],
+                "⌛ <b>Payment QR Expired</b>\n\n"
+                f"📋 Order ID: <code>{order_id}</code>\n"
+                "Your payment QR has expired.\n"
+                "Please generate a new QR to continue.",
+                reply_markup=expired_keyboard()
+            )
+        except Exception:
+            logging.exception("Expiry notification failed.")
 
 
-# ==================================================
-# PAYZAPI PAYMENT CHECK
-# ==================================================
+# =====================================================
+# VERIFY PAYMENT
+# =====================================================
 
-def check_one_payment(order_id):
-
+def verify_payment(order_id):
     order = get_order(order_id)
 
     if not order:
-        return "error"
+        return "not_found"
 
     if order["payment_verified"]:
         return "verified"
 
+    if order["status"] not in ("pending", "expired"):
+        return order["status"]
+
     try:
-
-        response = requests.get(
-            f"{PAYZAPI_BASE_URL}/check",
-            params={
-                "order_id": order["provider_order_id"]
-            },
-            headers=payzapi_headers(),
-            timeout=20
+        data = check_payzapi_order(
+            order["provider_order_id"]
         )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-        if not data.get("ok"):
-            return "error"
-
-        returned_id = str(data.get("order_id", ""))
-
-        if returned_id != str(order["provider_order_id"]):
-            logging.error("Provider order mismatch")
-            return "error"
-
-        status = str(
-            data.get("status", "")
-        ).lower()
-
-        if status == "completed":
-
-            try:
-                paid_amount = float(
-                    data.get(
-                        "amount",
-                        data.get("payable_amount")
-                    )
-                )
-            except (TypeError, ValueError):
-                logging.error("Missing payment amount")
-                return "error"
-
-            if abs(
-                paid_amount - float(order["expected_amount"])
-            ) > 0.001:
-
-                logging.error("Payment amount mismatch")
-                return "error"
-
-            with db_lock:
-                with closing(db_connect()) as con:
-
-                    con.execute("""
-                        UPDATE payment_orders
-                        SET status='payment_verified',
-                            payment_verified=1,
-                            admin_notified=0
-                        WHERE client_order_id=?
-                        AND payment_verified=0
-                        AND status IN ('pending', 'expired')
-                    """, (order_id,))
-
-                    con.commit()
-
-            delete_qr_message(order)
-
-            updated = get_order(order_id)
-
-            if updated and updated["screenshot_submitted"]:
-                notify_admin_screenshot(order_id)
-            else:
-                bot.send_message(
-                    order["user_id"],
-                    "✅ <b>PAYMENT VERIFIED!</b>\n\n"
-                    "PayZapi has confirmed your payment.\n\n"
-                    "📸 Please send your payment screenshot "
-                    "to complete admin verification.\n\n"
-                    "Your VIP access will be activated "
-                    "after admin approval."
-                )
-
-            return "verified"
-
-        elif status == "expired":
-
-            expire_order(order_id)
-            return "expired"
-
-        return "pending"
-
     except Exception:
-
-        logging.exception(
-            "Payment check error: %s",
-            order_id
-        )
-
+        logging.exception("PayZapi check failed.")
         return "error"
 
+    if not data:
+        return "pending"
 
-# ==================================================
-# ADMIN SCREENSHOT REVIEW
-# ==================================================
+    returned_order_id = str(data.get("order_id", ""))
+    if returned_order_id and returned_order_id != str(
+        order["provider_order_id"]
+    ):
+        logging.error("PayZapi order ID mismatch.")
+        return "mismatch"
 
-def admin_review_keyboard(order_id):
+    status = str(data.get("status", "")).lower()
 
-    keyboard = InlineKeyboardMarkup()
+    if status in ("completed", "success", "paid"):
+        try:
+            paid_amount = float(data.get("amount"))
+            expected_amount = float(order["expected_amount"])
+        except (TypeError, ValueError):
+            logging.error("Missing or invalid payment amount.")
+            return "amount_error"
 
-    keyboard.row(
+        if abs(paid_amount - expected_amount) > 0.01:
+            logging.error("Payment amount mismatch for %s", order_id)
+            return "amount_mismatch"
+
+        with db() as conn:
+            conn.execute("""
+                UPDATE payment_orders
+                SET payment_verified=1,
+                    status='payment_verified'
+                WHERE client_order_id=?
+                  AND payment_verified=0
+            """, (order_id,))
+
+        delete_qr_message(order)
+
+        try:
+            bot.send_message(
+                order["user_id"],
+                "✅ <b>Payment Found!</b>\n\n"
+                f"📋 Order ID: <code>{order_id}</code>\n"
+                "Your payment is verified by the payment system.\n"
+                "Please send your payment screenshot if you "
+                "have not already sent it.\n\n"
+                "👨‍💼 Admin approval is still required."
+            )
+        except Exception:
+            logging.exception("User verification message failed.")
+
+        order = get_order(order_id)
+        if order and order["screenshot_submitted"]:
+            notify_admin(order_id)
+
+        return "verified"
+
+    if status in ("expired", "failed", "cancelled"):
+        if order["status"] == "pending":
+            expire_order(order_id)
+        return status
+
+    return "pending"
+
+
+# =====================================================
+# SCREENSHOT AND ADMIN REVIEW
+# =====================================================
+
+def notify_admin(order_id):
+    order = get_order(order_id)
+
+    if not order:
+        return
+
+    if not order["payment_verified"]:
+        return
+
+    if not order["screenshot_submitted"]:
+        return
+
+    if order["admin_notified"]:
+        return
+
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
         InlineKeyboardButton(
             "✅ APPROVE",
             callback_data=f"approve_{order_id}"
@@ -845,856 +742,38 @@ def admin_review_keyboard(order_id):
         )
     )
 
-    return keyboard
-
-
-def notify_admin_screenshot(order_id):
-
-    order = get_order(order_id)
-
-    if not order or not order["screenshot_file_id"]:
-        return
-
-    if order["admin_notified"]:
-        return
-
-    verification = (
-        "✅ PayZapi verified"
-        if order["payment_verified"]
-        else "⏳ PayZapi verification pending"
-    )
-
     caption = (
-        "🔔 <b>NEW PAYMENT REQUEST</b>\n\n"
+        "🧾 <b>PAYMENT REVIEW</b>\n\n"
         f"👤 User ID: <code>{order['user_id']}</code>\n"
-        f"💎 Plan: {order['plan_name']}\n"
-        f"💰 Amount: ₹{order['expected_amount']:.2f}\n"
-        f"📋 Order ID: <code>{order_id}</code>\n\n"
-        f"🛡 {verification}\n\n"
-        "📸 User Payment Screenshot\n\n"
-        "Verify the payment in your UPI/bank account "
+        f"📦 Plan: {order['plan_name']}\n"
+        f"💰 Amount: ₹{order['expected_amount']}\n"
+        f"📋 Order ID: <code>{order_id}</code>\n"
+        "🛡 PayZapi: VERIFIED\n\n"
+        "Check the actual transaction in your bank/UPI app "
         "before approving."
     )
 
     try:
-
         bot.send_photo(
             ADMIN_ID,
             order["screenshot_file_id"],
             caption=caption,
-            reply_markup=admin_review_keyboard(order_id)
+            reply_markup=kb
         )
 
-        with closing(db_connect()) as con:
-
-            con.execute("""
+        with db() as conn:
+            conn.execute("""
                 UPDATE payment_orders
                 SET admin_notified=1
                 WHERE client_order_id=?
             """, (order_id,))
 
-            con.commit()
-
     except Exception:
-        logging.exception("Admin notification error")
+        logging.exception("Admin screenshot notification failed.")
 
 
-# ==================================================
-# ADMIN APPROVAL
-# ==================================================
-
-def fulfill_paid_order(order_id):
-
-    with payment_lock:
-
-        order = get_order(order_id)
-
-        if not order:
-            return False
-
-        if order["status"] == "fulfilled":
-            return True
-
-        if order["status"] != "invite_pending":
-            return False
-
-        if not order["admin_approved"]:
-            return False
-
-        try:
-            invite = bot.create_chat_invite_link(
-                chat_id=VIP_GROUP_ID,
-                member_limit=1,
-                name=f"VIP-{uuid.uuid4().hex[:8]}"
-            )
-
-        except Exception:
-
-            logging.exception("Invite creation error")
-
-            return False
-
-        now = utc_now()
-
-        with db_lock:
-
-            with closing(db_connect()) as con:
-
-                con.execute("BEGIN IMMEDIATE")
-
-                current = con.execute("""
-                    SELECT * FROM payment_orders
-                    WHERE client_order_id=?
-                """, (order_id,)).fetchone()
-
-                if (
-                    not current
-                    or current["status"] != "invite_pending"
-                    or current["status"] == "fulfilled"
-                ):
-
-                    con.rollback()
-
-                    try:
-                        bot.revoke_chat_invite_link(
-                            VIP_GROUP_ID,
-                            invite.invite_link
-                        )
-                    except Exception:
-                        pass
-
-                    return False
-
-                old = con.execute("""
-                    SELECT expires_at
-                    FROM auto_subscriptions
-                    WHERE user_id=?
-                """, (current["user_id"],)).fetchone()
-
-                old_expiry = (
-                    parse_date(old["expires_at"])
-                    if old else None
-                )
-
-                start_from = (
-                    old_expiry
-                    if old_expiry and old_expiry > now
-                    else now
-                )
-
-                new_expiry = start_from + timedelta(
-                    days=current["days"]
-                )
-
-                con.execute("""
-                    INSERT INTO auto_subscriptions (
-                        user_id, plan, expires_at
-                    )
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(user_id)
-                    DO UPDATE SET
-                        plan=excluded.plan,
-                        expires_at=excluded.expires_at
-                """, (
-                    current["user_id"],
-                    current["plan_name"],
-                    new_expiry.isoformat()
-                ))
-
-                con.execute("""
-                    UPDATE payment_orders
-                    SET status='fulfilled',
-                        invite_link=?
-                    WHERE client_order_id=?
-                    AND status='invite_pending'
-                """, (
-                    invite.invite_link,
-                    order_id
-                ))
-
-                con.commit()
-
-        try:
-
-            bot.send_message(
-                order["user_id"],
-                "🎉 <b>PAYMENT APPROVED!</b>\n\n"
-                "Congratulations! Your payment has "
-                "been successfully approved by our admin. ❤️\n\n"
-                "✅ Payment Status: Approved\n"
-                f"💎 Your VIP Plan: {order['plan_name']}\n"
-                f"📅 Validity: {order['days']} Days\n"
-                f"💰 Amount Paid: ₹{order['expected_amount']:.2f}\n\n"
-                "🔐 Your VIP access is now activated!\n\n"
-                "👇 Click below to join our exclusive VIP group.\n\n"
-                f"{invite.invite_link}\n\n"
-                "⚠️ This link allows one successful join."
-            )
-
-        except Exception:
-            logging.exception("User notification error")
-
-        try:
-            bot.send_message(
-                ADMIN_ID,
-                "✅ <b>VIP ORDER APPROVED</b>\n\n"
-                f"User ID: {order['user_id']}\n"
-                f"Plan: {order['plan_name']}\n"
-                f"Order: <code>{order_id}</code>"
-            )
-        except Exception:
-            pass
-
-        return True
-
-
-def admin_approve(order_id):
-
-    order = get_order(order_id)
-
-    if not order:
-        return False, "Order not found."
-
-    if order["status"] == "fulfilled":
-        return True, "Already approved."
-
-    if not order["screenshot_submitted"]:
-        return False, "Payment screenshot not received."
-
-    if not order["payment_verified"]:
-        return False, (
-            "PayZapi has not verified this payment yet. "
-            "Please check the actual UPI/bank transaction."
-        )
-
-    with db_lock:
-        with closing(db_connect()) as con:
-
-            con.execute("""
-                UPDATE payment_orders
-                SET admin_approved=1,
-                    status='invite_pending'
-                WHERE client_order_id=?
-                AND status='payment_verified'
-                AND payment_verified=1
-                AND screenshot_submitted=1
-            """, (order_id,))
-
-            con.commit()
-
-    success = fulfill_paid_order(order_id)
-
-    if success:
-        return True, "Payment approved and VIP invite processed."
-
-    return False, (
-        "Approval saved, but invite creation failed. "
-        "Bot will retry automatically."
-    )
-
-
-def admin_reject(order_id):
-
-    order = get_order(order_id)
-
-    if not order:
-        return False
-
-    if order["status"] == "fulfilled":
-        return False
-
-    with db_lock:
-        with closing(db_connect()) as con:
-
-            con.execute("""
-                UPDATE payment_orders
-                SET status='rejected'
-                WHERE client_order_id=?
-                AND status NOT IN ('fulfilled', 'rejected')
-            """, (order_id,))
-
-            con.commit()
-
-    delete_qr_message(order)
-
-    try:
-
-        bot.send_message(
-            order["user_id"],
-            "❌ <b>PAYMENT REJECTED</b>\n\n"
-            "Sorry! Your payment could not be approved.\n\n"
-            "Please contact our support team for assistance.\n\n"
-            f"📋 Order ID: <code>{order_id}</code>\n"
-            f"💬 Support: {SUPPORT_LINK}"
-        )
-
-    except Exception:
-        logging.exception("Reject notification error")
-
-    return True
-
-
-# ==================================================
-# SCREENSHOT HANDLER
-# ==================================================
-
-@bot.message_handler(content_types=["photo"])
-def receive_payment_screenshot(message):
-
-    user_id = message.from_user.id
-
-    with closing(db_connect()) as con:
-
-        order = con.execute("""
-            SELECT * FROM payment_orders
-            WHERE user_id=?
-            AND status IN ('pending', 'payment_verified')
-            ORDER BY created_at DESC
-            LIMIT 1
-        """, (user_id,)).fetchone()
-
-    if not order:
-
-        bot.reply_to(
-            message,
-            "⚠️ No active payment order found.\n"
-            "Please purchase a plan first."
-        )
-
-        return
-
-    if order["screenshot_submitted"]:
-
-        bot.reply_to(
-            message,
-            "📸 Your screenshot has already been received.\n"
-            "Please wait for admin review."
-        )
-
-        return
-
-    file_id = message.photo[-1].file_id
-
-    with closing(db_connect()) as con:
-
-        con.execute("""
-            UPDATE payment_orders
-            SET screenshot_file_id=?,
-                screenshot_submitted=1,
-                admin_notified=0
-            WHERE client_order_id=?
-        """, (
-            file_id,
-            order["client_order_id"]
-        ))
-
-        con.commit()
-
-    bot.reply_to(
-        message,
-        "📸 <b>PAYMENT SCREENSHOT RECEIVED!</b>\n\n"
-        "Your screenshot has been sent to our admin.\n\n"
-        "🛡 Payment verification is in progress.\n"
-        "⏳ Please wait for admin approval."
-    )
-
-    notify_admin_screenshot(
-        order["client_order_id"]
-    )
-
-
-# ==================================================
-# COUNTDOWN UPDATES
-# ==================================================
-
-def update_countdowns():
-
-    with closing(db_connect()) as con:
-
-        orders = con.execute("""
-            SELECT * FROM payment_orders
-            WHERE status='pending'
-            AND qr_message_id IS NOT NULL
-        """).fetchall()
-
-    for order in orders:
-
-        expiry = parse_date(order["expires_at"])
-
-        if not expiry:
-            continue
-
-        remaining = max(
-            0,
-            int((expiry - utc_now()).total_seconds())
-        )
-
-        bucket = math.ceil(
-            remaining / COUNTDOWN_INTERVAL
-        )
-
-        if bucket == order["last_countdown_bucket"]:
-            continue
-
-        if remaining <= 0:
-            expire_order(order["client_order_id"])
-            continue
-
-        try:
-
-            bot.edit_message_caption(
-                chat_id=order["user_id"],
-                message_id=order["qr_message_id"],
-                caption=payment_caption(order),
-                reply_markup=payment_keyboard(
-                    order["client_order_id"]
-                )
-            )
-
-            with closing(db_connect()) as con:
-
-                con.execute("""
-                    UPDATE payment_orders
-                    SET last_countdown_bucket=?
-                    WHERE client_order_id=?
-                """, (
-                    bucket,
-                    order["client_order_id"]
-                ))
-
-                con.commit()
-
-        except Exception:
-            logging.debug("Countdown update skipped.")
-
-
-# ==================================================
-# BACKGROUND PAYMENT CHECKER
-# ==================================================
-
-def payment_checker():
-
-    while True:
-
-        try:
-
-            with closing(db_connect()) as con:
-
-                orders = con.execute("""
-                    SELECT client_order_id, status, expires_at
-                    FROM payment_orders
-                    WHERE status IN (
-                        'pending',
-                        'invite_pending'
-                    )
-                    ORDER BY created_at ASC
-                    LIMIT 30
-                """).fetchall()
-
-            for order in orders:
-
-                order_id = order["client_order_id"]
-
-                if order["status"] == "pending":
-
-                    check_one_payment(order_id)
-
-                    latest = get_order(order_id)
-
-                    if not latest:
-                        continue
-
-                    if latest["status"] == "pending":
-
-                        expiry = parse_date(
-                            latest["expires_at"]
-                        )
-
-                        if expiry and utc_now() >= expiry:
-                            expire_order(order_id)
-
-                elif order["status"] == "invite_pending":
-
-                    fulfill_paid_order(order_id)
-
-            update_countdowns()
-
-        except Exception:
-            logging.exception("Payment checker error")
-
-        time.sleep(PAYMENT_CHECK_INTERVAL)
-
-
-# ==================================================
-# TELEGRAM COMMANDS
-# ==================================================
-
-@bot.message_handler(commands=["start"])
-def start(message):
-    main_menu(message.chat.id)
-
-
-@bot.message_handler(commands=["myplan"])
-def myplan_command(message):
-    show_my_plan(
-        message.chat.id,
-        message.from_user.id
-    )
-
-
-# ==================================================
-# CALLBACK HANDLER
-# ==================================================
-
-@bot.callback_query_handler(func=lambda call: True)
-def callbacks(call):
-
-    data = call.data
-
-    bot.answer_callback_query(call.id)
-
-    # Admin approval
-
-    if data.startswith("approve_"):
-
-        if call.from_user.id != ADMIN_ID:
-            bot.answer_callback_query(
-                call.id,
-                "Not authorized!",
-                show_alert=True
-            )
-            return
-
-        order_id = data[len("approve_"):]
-
-        success, result = admin_approve(order_id)
-
-        if success:
-
-            try:
-                bot.edit_message_reply_markup(
-                    call.message.chat.id,
-                    call.message.message_id,
-                    reply_markup=None
-                )
-            except Exception:
-                pass
-
-            bot.answer_callback_query(
-                call.id,
-                "Approved!",
-                show_alert=True
-            )
-
-        else:
-
-            bot.answer_callback_query(
-                call.id,
-                result,
-                show_alert=True
-            )
-
-        return
-
-    # Admin rejection
-
-    if data.startswith("reject_"):
-
-        if call.from_user.id != ADMIN_ID:
-            bot.answer_callback_query(
-                call.id,
-                "Not authorized!",
-                show_alert=True
-            )
-            return
-
-        order_id = data[len("reject_"):]
-
-        success = admin_reject(order_id)
-
-        if success:
-
-            try:
-                bot.edit_message_reply_markup(
-                    call.message.chat.id,
-                    call.message.message_id,
-                    reply_markup=None
-                )
-            except Exception:
-                pass
-
-            bot.answer_callback_query(
-                call.id,
-                "Payment rejected.",
-                show_alert=True
-            )
-
-        return
-
-    chat_id = call.message.chat.id
-    user_id = call.from_user.id
-    message_id = call.message.message_id
-
-    # Home
-
-    if data == "home":
-        main_menu(chat_id, message_id)
-        return
-
-    # Buy plans
-
-    if data == "buy":
-        plans_menu(chat_id, message_id)
-        return
-
-    # My plan
-
-    if data == "my_plan":
-        show_my_plan(
-            chat_id,
-            user_id,
-            message_id
-        )
-        return
-
-    # Create payment order
-
-    if data in PLANS:
-
-        try:
-
-            bot.edit_message_text(
-                "⏳ Generating your payment QR...",
-                chat_id,
-                message_id
-            )
-
-            order_id = create_payzapi_order(
-                user_id,
-                data
-            )
-
-            show_payment(
-                chat_id,
-                order_id
-            )
-
-        except Exception:
-
-            logging.exception("Order creation error")
-
-            bot.send_message(
-                chat_id,
-                "❌ Payment QR could not be generated.\n"
-                "Please try again or contact support."
-            )
-
-        return
-
-    # Check payment
-
-    if data.startswith("check_"):
-
-        order_id = data[len("check_"):]
-
-        order = get_order(order_id)
-
-        if not order or order["user_id"] != user_id:
-            return
-
-        # Remove old QR message when checking
-
-        delete_qr_message(order)
-
-        result = check_one_payment(order_id)
-
-        if result == "verified":
-
-            updated = get_order(order_id)
-
-            if updated and updated["screenshot_submitted"]:
-
-                notify_admin_screenshot(order_id)
-
-                bot.send_message(
-                    chat_id,
-                    "✅ <b>PAYMENT VERIFIED!</b>\n\n"
-                    "Your screenshot is with our admin.\n"
-                    "Please wait for final approval."
-                )
-
-            else:
-
-                bot.send_message(
-                    chat_id,
-                    "✅ <b>PAYMENT VERIFIED!</b>\n\n"
-                    "📸 Please send your payment screenshot.\n"
-                    "VIP access requires admin approval."
-                )
-
-        elif result == "pending":
-
-            keyboard = InlineKeyboardMarkup()
-
-            keyboard.row(
-                InlineKeyboardButton(
-                    "🔄 SHOW QR AGAIN",
-                    callback_data=f"showqr_{order_id}"
-                )
-            )
-
-            keyboard.row(
-                InlineKeyboardButton(
-                    "💬 CONTACT SUPPORT",
-                    url=SUPPORT_LINK
-                )
-            )
-
-            bot.send_message(
-                chat_id,
-                "⏳ <b>PAYMENT STILL PENDING</b>\n\n"
-                "No successful payment has been detected yet.\n"
-                "Your previous QR message has been removed.\n\n"
-                "You can show the same QR again while it is valid.",
-                reply_markup=keyboard
-            )
-
-        elif result == "expired":
-
-            expire_order(order_id)
-
-        else:
-
-            bot.send_message(
-                chat_id,
-                "⚠️ Payment status could not be checked.\n"
-                "Please try again shortly or contact support."
-            )
-
-        return
-
-    # Show same QR again
-
-    if data.startswith("showqr_"):
-
-        order_id = data[len("showqr_"):]
-
-        order = get_order(order_id)
-
-        if not order or order["user_id"] != user_id:
-            return
-
-        if order["status"] != "pending":
-            bot.send_message(
-                chat_id,
-                "❌ This QR is no longer active."
-            )
-            return
-
-        expiry = parse_date(order["expires_at"])
-
-        if not expiry or utc_now() >= expiry:
-            expire_order(order_id)
-            return
-
-        show_payment(chat_id, order_id)
-        return
-
-    # Generate new QR after expiry
-
-    if data.startswith("new_"):
-
-        old_id = data[len("new_"):]
-
-        old_order = get_order(old_id)
-
-        if (
-            not old_order
-            or old_order["user_id"] != user_id
-            or old_order["status"] != "expired"
-        ):
-            return
-
-        try:
-
-            new_id = create_payzapi_order(
-                user_id,
-                old_order["plan_key"]
-            )
-
-            show_payment(
-                chat_id,
-                new_id
-            )
-
-        except Exception:
-
-            logging.exception("New QR error")
-
-            bot.send_message(
-                chat_id,
-                "❌ New QR could not be generated. "
-                "Please contact support."
-            )
-
-        return
-
-
-# ==================================================
-# RENDER HEALTH CHECK SERVER
-# ==================================================
-
-class HealthHandler(BaseHTTPRequestHandler):
-
-    def do_GET(self):
-
-        self.send_response(200)
-        self.send_header(
-            "Content-Type",
-            "text/plain"
-        )
-        self.end_headers()
-
-        self.wfile.write(b"VIP STORE BOT RUNNING")
-
-    def log_message(self, format, *args):
-        pass
-
-
-def start_health_server():
-
-    port = int(os.getenv("PORT", "10000"))
-
-    server = HTTPServer(
-        ("0.0.0.0", port),
-        HealthHandler
-    )
-
-    server.serve_forever()
-
-
-# ==================================================
-# START BOT
-# ==================================================
-
-if __name__ == "__main__":
-
-    init_db()
-
-    threading.Thread(
-        target=payment_checker,
-        daemon=True
-    ).start()
-
-    threading.Thread(
-        target=start_health_server,
-        daemon=True
-    ).start()
-
-    logging.info("VIP STORE BOT STARTED")
-
-    bot.infinity_polling(
-        skip_pending=True,
-        timeout=30,
-        long_polling_timeout=30
-    )
+@bot.message_handler(
+    content_types=["photo"],
+    func=lambda message: message.chat.type == "private"
+)
+def rece
