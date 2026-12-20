@@ -675,22 +675,39 @@ def plan_callback(call):
     plan_key = call.data.split(":", 1)[1]
     if plan_key not in PLANS:
         return
-    loading_message = bot.send_message(
-        call.message.chat.id, "⏳ Generating your secure payment link..."
-    )
+    chat_id = call.message.chat.id
+
+    # Replace the Plans page immediately with the loading interface.
+    # This removes the old plan buttons while the payment link is being created.
+    try:
+        loading_message = bot.edit_message_text(
+            "⏳ Generating your secure payment link...",
+            chat_id,
+            call.message.message_id,
+            reply_markup=None
+        )
+        loading_message_id = call.message.message_id
+    except Exception as edit_exc:
+        log.info("Could not replace Plans page with loading message: %s", edit_exc)
+        loading_message = bot.send_message(
+            chat_id, "⏳ Generating your secure payment link..."
+        )
+        loading_message_id = loading_message.message_id
+
     try:
         order_id = create_order_for_user(call.from_user.id, plan_key)
-        show_order_payment_link(call.message.chat.id, order_id)
+        # Payment page is sent after the loading message; remove loading interface.
+        show_order_payment_link(chat_id, order_id)
     except Exception as exc:
         log.exception("Order creation failed (PayZapi payment-link creation)")
         bot.send_message(
-            call.message.chat.id,
+            chat_id,
             "❌ Payment link generate nahi ho sakya. Thodi der baad try karo ya support naal contact karo.",
             reply_markup=support_keyboard()
         )
     finally:
         try:
-            bot.delete_message(call.message.chat.id, loading_message.message_id)
+            bot.delete_message(chat_id, loading_message_id)
         except Exception as delete_exc:
             log.info("Could not delete payment-link loading message: %s", delete_exc)
 
