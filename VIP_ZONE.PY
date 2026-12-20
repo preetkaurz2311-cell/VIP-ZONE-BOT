@@ -182,11 +182,34 @@ def support_keyboard():
 
 def plan_menu():
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("🎁 1 Month (30 days) ₹199", callback_data="plan:monthly"))
-    kb.row(InlineKeyboardButton("🎁 3 Months (90 days) 499", callback_data="plan:three_months"))
-    kb.row(InlineKeyboardButton("🎁 1 Yearly (365 days) ₹999", callback_data="plan:yearly"))
+    kb.row(InlineKeyboardButton("💎 1 Month — ₹199", callback_data="plan:monthly"))
+    kb.row(InlineKeyboardButton("💎 3 Months — ₹499", callback_data="plan:three_months"))
+    kb.row(InlineKeyboardButton("💎 12 Months — ₹999", callback_data="plan:yearly"))
     kb.row(InlineKeyboardButton("⬅️ Back", callback_data="home"))
     return kb
+
+def plans_text():
+    return (
+        "⚡ Vip\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🔒 Choose your Vip plan and step into exclusive content ✔️\n\n"
+        "💎 1 Month — ₹199\n"
+        "💎 3 Months — ₹499 (₹166/m, 16% cheaper)\n"
+        "💎 12 Months — ₹999 (₹83/m, 58% cheaper)\n\n"
+        "💎 Access our premium video collection\n"
+        "⚡️ Payment verification and admin approval required\n"
+        "🔒 Upgrade now and enjoy a true Vip experience."
+    )
+
+def edit_or_send_plans(chat_id, message_id=None):
+    if message_id is not None:
+        try:
+            bot.edit_message_text(plans_text(), chat_id, message_id, reply_markup=plan_menu())
+            return
+        except Exception as exc:
+            log.info("Could not replace current message with plans page: %s", exc)
+    bot.send_message(chat_id, plans_text(), reply_markup=plan_menu())
+
 
 def payment_link_keyboard(payment_url, order_id):
     kb = InlineKeyboardMarkup()
@@ -223,20 +246,7 @@ def send_home(chat_id):
 
 
 def send_plans(chat_id):
-    # Original Plans Description message; original prices and callbacks retained.
-    bot.send_message(
-        chat_id,
-        "⚡ Vip\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🔒 Choose your Vip plan and step into exclusive content ✔️\n\n"
-        "💎 1 Month — ₹199\n"
-        "💎 3 Months — ₹499 (₹166/m, 16% cheaper)\n"
-        "💎 12 Months — ₹999 (₹83/m, 58% cheaper)\n\n"
-        "💎 Access our premium video collection\n"
-        "⚡️ Payment verification and admin approval required\n"
-        "🔒 Upgrade now and enjoy a true Vip experience.",
-        reply_markup=plan_menu()
-    )
+    bot.send_message(chat_id, plans_text(), reply_markup=plan_menu())
 
 # ============================================================
 # PAYZAPI INTEGRATION
@@ -638,12 +648,26 @@ def start_handler(message):
 @bot.callback_query_handler(func=lambda call: call.data == "home")
 def home_callback(call):
     bot.answer_callback_query(call.id)
-    send_home(call.message.chat.id)
+    try:
+        bot.edit_message_text(
+            "🔥 WELCOME TO VIP STORE 🔥\n\n"
+            "Welcome! We're glad to have you here.\n\n"
+            "✨ Explore our subscription plans.\n\n"
+            "🎯 Check out the demo.\n\n"
+            "⚡ Get support whenever you need assistance.\n\n"
+            "👇 Select an option below:",
+            call.message.chat.id, call.message.message_id,
+            reply_markup=main_menu()
+        )
+    except Exception as exc:
+        log.info("Could not replace current message with home menu: %s", exc)
+        send_home(call.message.chat.id)
 
 @bot.callback_query_handler(func=lambda call: call.data == "buy")
 def buy_callback(call):
     bot.answer_callback_query(call.id)
-    send_plans(call.message.chat.id)
+    # Replaces the expired-payment notification with the original Plans page.
+    edit_or_send_plans(call.message.chat.id, call.message.message_id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("plan:"))
 def plan_callback(call):
@@ -677,18 +701,24 @@ def cancel_payment_callback(call):
     result = cancel_order_safely(order_id, call.from_user.id)
     if result == "cancelled":
         bot.answer_callback_query(call.id, "Payment cancelled.")
+        chat_id = call.message.chat.id
         try:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
-        except Exception:
-            pass
-        bot.send_message(
-            call.message.chat.id,
-            "❌ *PAYMENT CANCELLED*\n\n"
-            f"🆔 Order ID: `{order_id}`\n"
-            "You can select a plan again whenever you're ready.",
-            parse_mode="Markdown"
-        )
-        send_plans(call.message.chat.id)
+            bot.edit_message_text(
+                "❌ *PAYMENT CANCELLED*\n\n"
+                "Your payment session has been cancelled successfully.\n\n"
+                f"🆔 Order ID: `{order_id}`\n\n"
+                "↩️ Returning to plans...",
+                chat_id, call.message.message_id,
+                parse_mode="Markdown", reply_markup=None
+            )
+            time.sleep(3)
+            try:
+                bot.delete_message(chat_id, call.message.message_id)
+            except Exception as delete_exc:
+                log.info("Could not delete cancellation confirmation: %s", delete_exc)
+        except Exception as exc:
+            log.info("Could not display cancellation confirmation: %s", exc)
+        send_plans(chat_id)
     elif result == "already_paid":
         bot.answer_callback_query(call.id, "Payment appears paid. Send your screenshot; admin approval is still required.", show_alert=True)
     elif result == "not_cancellable":
@@ -772,17 +802,36 @@ def my_plan_callback(call):
             (call.from_user.id,)
         ).fetchone()
         conn.close()
-    if not row:
-        bot.send_message(call.message.chat.id, "You do not have an active VIP subscription.")
-        return
-    expiry = parse_dt(row["expires_at"])
-    if expiry <= now_utc():
-        bot.send_message(call.message.chat.id, "Your VIP subscription has expired.")
-        return
-    bot.send_message(
-        call.message.chat.id,
-        f"💎 Plan: {row['plan']}\n⏳ Expires: {expiry.strftime('%d %b %Y, %H:%M UTC')}"
-    )
+
+    back_kb = InlineKeyboardMarkup()
+    back_kb.row(InlineKeyboardButton("⬅️ Back", callback_data="home"))
+
+    if not row or parse_dt(row["expires_at"]) <= now_utc():
+        text = (
+            "📋 MY PLAN\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "❌ No active plan found\n\n"
+            "Purchase a plan to get access!"
+        )
+    else:
+        expiry = parse_dt(row["expires_at"])
+        text = (
+            "📋 MY PLAN\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "✅ Active Subscription\n\n"
+            f"💎 Plan: {row['plan']}\n"
+            f"📅 Expiry: {expiry.strftime('%d %b %Y, %H:%M UTC')}"
+        )
+
+    try:
+        bot.edit_message_text(
+            text, call.message.chat.id, call.message.message_id,
+            reply_markup=back_kb
+        )
+    except Exception as exc:
+        log.info("Could not replace message with My Plan: %s", exc)
+        bot.send_message(call.message.chat.id, text, reply_markup=back_kb)
+
 
 @bot.message_handler(content_types=["photo"], func=lambda message: message.chat.type == "private")
 def receive_payment_screenshot(message):
