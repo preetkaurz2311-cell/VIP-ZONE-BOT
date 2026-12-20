@@ -182,9 +182,9 @@ def support_keyboard():
 
 def plan_menu():
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("💎 1 Month — ₹199", callback_data="plan:monthly"))
-    kb.row(InlineKeyboardButton("💎 3 Months — ₹499", callback_data="plan:three_months"))
-    kb.row(InlineKeyboardButton("💎 12 Months — ₹999", callback_data="plan:yearly"))
+    kb.row(InlineKeyboardButton("🎁 1 Month — ₹199", callback_data="plan:monthly"))
+    kb.row(InlineKeyboardButton("🎁 3 Months — ₹499", callback_data="plan:three_months"))
+    kb.row(InlineKeyboardButton("🎁 12 Months — ₹999", callback_data="plan:yearly"))
     kb.row(InlineKeyboardButton("⬅️ Back", callback_data="home"))
     return kb
 
@@ -211,7 +211,12 @@ def admin_keyboard(order_id):
 def send_home(chat_id):
     bot.send_message(
         chat_id,
-        "👋 Welcome to VIP Store!\n\nChoose an option below:",
+        "🔥 WELCOME TO VIP STORE 🔥\n\n"
+        "Welcome! We're glad to have you here.\n\n"
+        "✨ Explore our subscription plans.\n\n"
+        "🎯 Check out the demo.\n\n"
+        "⚡ Get support whenever you need assistance.\n\n"
+        "👇 Select an option below:",
         reply_markup=main_menu()
     )
 
