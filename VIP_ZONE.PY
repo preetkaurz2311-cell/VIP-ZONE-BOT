@@ -182,16 +182,17 @@ def support_keyboard():
 
 def plan_menu():
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("🎁 1 Month — ₹199", callback_data="plan:monthly"))
-    kb.row(InlineKeyboardButton("🎁 3 Months — ₹499", callback_data="plan:three_months"))
-    kb.row(InlineKeyboardButton("🎁 12 Months — ₹999", callback_data="plan:yearly"))
+    kb.row(InlineKeyboardButton("💎 1 Month — ₹199", callback_data="plan:monthly"))
+    kb.row(InlineKeyboardButton("💎 3 Months — ₹499", callback_data="plan:three_months"))
+    kb.row(InlineKeyboardButton("💎 12 Months — ₹999", callback_data="plan:yearly"))
     kb.row(InlineKeyboardButton("⬅️ Back", callback_data="home"))
     return kb
 
-def payment_link_keyboard(payment_url):
+def payment_link_keyboard(payment_url, order_id):
     kb = InlineKeyboardMarkup()
+    # Required order: PAY NOW, then CANCEL PAYMENT, both below the timer.
     kb.row(InlineKeyboardButton("💳 PAY NOW", url=payment_url))
-    kb.row(InlineKeyboardButton("💬 CONTACT SUPPORT", url=SUPPORT_URL))
+    kb.row(InlineKeyboardButton("❌ CANCEL PAYMENT", callback_data=f"cancel:{order_id}"))
     return kb
 
 def expired_keyboard():
@@ -218,6 +219,23 @@ def send_home(chat_id):
         "⚡ Get support whenever you need assistance.\n\n"
         "👇 Select an option below:",
         reply_markup=main_menu()
+    )
+
+
+def send_plans(chat_id):
+    # Original Plans Description message; original prices and callbacks retained.
+    bot.send_message(
+        chat_id,
+        "⚡ Vip\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🔒 Choose your Vip plan and step into exclusive content ✔️\n\n"
+        "💎 1 Month — ₹199\n"
+        "💎 3 Months — ₹499 (₹166/m, 16% cheaper)\n"
+        "💎 12 Months — ₹999 (₹83/m, 58% cheaper)\n\n"
+        "💎 Access our premium video collection\n"
+        "⚡️ Payment verification and admin approval required\n"
+        "🔒 Upgrade now and enjoy a true Vip experience.",
+        reply_markup=plan_menu()
     )
 
 # ============================================================
@@ -368,53 +386,95 @@ def show_order_payment_link(chat_id, order_id):
         return
     if not order["payment_url"]:
         raise RuntimeError("PayZapi did not return a hosted payment URL.")
+
     expires = parse_dt(order["expires_at"])
     if now_utc() >= expires:
         update_order(order_id, status="expired")
         bot.send_message(
             chat_id,
-            f"⌛ This payment link has expired.\nOrder ID: {order_id}\nPlease generate a new link.",
-            reply_markup=expired_keyboard()
+            "⏰ *PAYMENT LINK EXPIRED*\n\n"
+            f"🆔 Order ID: `{order_id}`\n\n"
+            "Already paid? Contact support with your Order ID. Otherwise, generate a new payment link.",
+            parse_mode="Markdown", reply_markup=expired_keyboard()
         )
         return
-    remaining = max(0, int((expires - now_utc()).total_seconds()))
-    mins, secs = divmod(remaining, 60)
+
+    amount = float(order["expected_amount"])
     message = (
-        "💳 *Complete your payment*\n\n"
+        "📍 *PAY & BUY PLAN*\n\n"
         f"📦 Plan: {order['plan_name']}\n"
-        f"💰 Amount: ₹{order['expected_amount']:.2f}\n"
-        f"🧾 Order ID: `{order_id}`\n"
-        f"⏳ Link valid for: {mins}:{secs:02d}\n\n"
-        "1. Tap PAY NOW and complete payment.\n"
-        "2. Return to this chat and send your payment screenshot.\n"
-        "3. Admin will verify the actual transaction and approve your VIP access.\n\n"
-        "⚠️ Screenshot alone does not guarantee approval."
+        f"⏳ Duration: {order['days']} days\n"
+        f"💰 Amount: ₹{amount:.2f}\n\n"
+        "ℹ️ *HOW TO PAY:*\n"
+        "📱 Click PAY NOW to open the secure payment page.\n"
+        "💳 Complete payment using GPay, PhonePe or Paytm.\n"
+        "📸 After payment, take a screenshot and send it to this bot.\n"
+        f"⚠️ Pay exactly ₹{amount:.2f}. Don't change the amount.\n\n"
+        f"📋 Order ID: `{order_id}`\n\n"
+        "⏳ *WAITING FOR PAYMENT...*\n"
+        "⏳ Expires in: *05:00*"
     )
-    bot.send_message(
+    sent = bot.send_message(
         chat_id, message, parse_mode="Markdown",
-        reply_markup=payment_link_keyboard(order["payment_url"])
+        reply_markup=payment_link_keyboard(order["payment_url"], order_id)
     )
+    # Reuse the existing qr_message_id DB column for this payment message ID.
+    update_order(order_id, qr_message_id=sent.message_id)
+
+
+def get_provider_status(check_data):
+    if not isinstance(check_data, dict):
+        return ""
+    body = check_data.get("data") if isinstance(check_data.get("data"), dict) else check_data
+    return str(body.get("status", "")).strip().lower()
+
+
+def cancel_order_safely(order_id, user_id):
+    order = get_order(order_id)
+    if not order or int(order["user_id"]) != int(user_id):
+        return "not_found"
+    if order["status"] in ("approved", "rejected", "cancelled", "screenshot_received"):
+        return "not_cancellable"
+
+    # A failed/unknown status lookup must never result in cancellation.
+    try:
+        _, check_data = check_payzapi_order(order)
+        provider_status = get_provider_status(check_data)
+    except Exception:
+        log.exception("PayZapi status check failed before cancellation: %s", order_id)
+        return "status_unavailable"
+
+    paid_states = {"completed", "paid", "success", "successful", "captured"}
+    unpaid_states = {"pending", "created", "unpaid", "initiated", "expired", "cancelled", "canceled", "failed"}
+    if provider_status in paid_states:
+        return "already_paid"
+    if provider_status not in unpaid_states:
+        log.warning("Unknown PayZapi status '%s' for order %s", provider_status, order_id)
+        return "status_unavailable"
+
+    update_order(order_id, status="cancelled")
+    return "cancelled"
 
 def expire_order(order_id, notify=False):
-    """Expire one order once and notify the user with the SAME order ID."""
+    """Expire unpaid orders and notify with the original Order ID."""
     order = get_order(order_id)
-    if not order or order["status"] in ("approved", "rejected"):
+    if not order or order["status"] in ("approved", "rejected", "cancelled", "screenshot_received"):
         return
-
-    # Keep screenshot_received intact so the admin can still review a payment
-    # screenshot submitted before expiry. Pending orders become expired.
     if order["status"] == "pending":
         update_order(order_id, status="expired")
-
+    if order["qr_message_id"]:
+        try:
+            bot.edit_message_reply_markup(order["user_id"], order["qr_message_id"], reply_markup=None)
+        except Exception:
+            pass
     if notify and not order["notified_expired"]:
         try:
             bot.send_message(
                 order["user_id"],
-                "⌛ *Your 5-minute payment link has expired.*\n\n"
-                f"🧾 Order ID: `{order_id}`\n\n"
-                "This order is now closed for new payments. If you already paid, "
-                "contact support and mention this same Order ID. Otherwise, "
-                "generate a new payment link.",
+                "⏰ *PAYMENT LINK EXPIRED*\n\n"
+                "Your payment session has expired.\n\n"
+                f"🆔 Order ID: `{order_id}`\n\n"
+                "Already paid? Contact support with your Order ID.",
                 parse_mode="Markdown", reply_markup=expired_keyboard()
             )
             update_order(order_id, notified_expired=1)
@@ -423,26 +483,57 @@ def expire_order(order_id, notify=False):
 
 
 def payment_expiry_checker():
-    """Check pending checkout deadlines and send one expiry notice per order."""
+    """Refresh the countdown and expire unpaid orders after five minutes."""
+    last_edit = {}
     while True:
         try:
             with db_lock:
                 conn = db_connect()
                 rows = conn.execute("""
-                    SELECT client_order_id, expires_at
+                    SELECT client_order_id, expires_at, user_id, qr_message_id
                     FROM payment_orders
-                    WHERE status IN ('pending', 'screenshot_received')
-                      AND admin_approved=0 AND admin_rejected=0
-                      AND notified_expired=0
+                    WHERE status='pending' AND admin_approved=0 AND admin_rejected=0
                 """).fetchall()
                 conn.close()
             now = now_utc()
             for row in rows:
+                order_id = row["client_order_id"]
                 try:
-                    if now >= parse_dt(row["expires_at"]):
-                        expire_order(row["client_order_id"], notify=True)
+                    remaining = int((parse_dt(row["expires_at"]) - now).total_seconds())
+                    if remaining <= 0:
+                        expire_order(order_id, notify=True)
+                        continue
+                    if row["qr_message_id"] and time.time() - last_edit.get(order_id, 0) >= 15:
+                        order = get_order(order_id)
+                        if not order or order["status"] != "pending":
+                            continue
+                        mins, secs = divmod(remaining, 60)
+                        amount = float(order["expected_amount"])
+                        text = (
+                            "📍 *PAY & BUY PLAN*\n\n"
+                            f"📦 Plan: {order['plan_name']}\n"
+                            f"⏳ Duration: {order['days']} days\n"
+                            f"💰 Amount: ₹{amount:.2f}\n\n"
+                            "ℹ️ *HOW TO PAY:*\n"
+                            "📱 Click PAY NOW to open the secure payment page.\n"
+                            "💳 Complete payment using GPay, PhonePe or Paytm.\n"
+                            "📸 After payment, take a screenshot and send it to this bot.\n"
+                            f"⚠️ Pay exactly ₹{amount:.2f}. Don't change the amount.\n\n"
+                            f"📋 Order ID: `{order_id}`\n\n"
+                            "⏳ *WAITING FOR PAYMENT...*\n"
+                            f"⏳ Expires in: *{mins:02d}:{secs:02d}*"
+                        )
+                        try:
+                            bot.edit_message_text(
+                                text, row["user_id"], row["qr_message_id"],
+                                parse_mode="Markdown",
+                                reply_markup=payment_link_keyboard(order["payment_url"], order_id)
+                            )
+                            last_edit[order_id] = time.time()
+                        except Exception as exc:
+                            log.debug("Countdown refresh skipped for %s: %s", order_id, exc)
                 except Exception:
-                    log.exception("Could not expire payment order %s", row["client_order_id"])
+                    log.exception("Could not process expiry for order %s", order_id)
         except Exception:
             log.exception("Payment expiry checker loop failed")
         time.sleep(PAYMENT_EXPIRY_SCAN_SECONDS)
@@ -516,16 +607,25 @@ def activate_subscription(order):
 
     update_order(order["client_order_id"], status="approved", admin_approved=1)
     text = (
-        "🎉 *Your VIP subscription is approved!*\n\n"
+        "🎉 *PAYMENT APPROVED!*\n\n"
+        "✅ Your payment has been successfully verified.\n\n"
+        "💎 *Your VIP Subscription is now Active!*\n\n"
         f"📦 Plan: {order['plan_name']}\n"
-        f"⏳ Duration: {order['days']} days\n"
-        f"🧾 Order ID: `{order['client_order_id']}`\n"
+        f"🆔 Order ID: `{order['client_order_id']}`\n"
+        f"💰 Amount Paid: ₹{float(order['expected_amount']):.2f}\n"
+        f"📅 Validity: {order['days']} Days\n"
+        f"📆 Expiry Date: {expiry.astimezone().strftime('%d %b %Y, %I:%M %p')}\n\n"
+        "🔐 Tap the button below to join our VIP Group.\n"
+        "⚠️ This is your personal one-time invite link. Do not share it."
     )
     if invite:
-        text += f"\n🔗 Your one-time VIP invite link:\n{invite}"
+        kb = InlineKeyboardMarkup()
+        kb.row(InlineKeyboardButton("Join Link Now ✅", url=invite))
+        kb.row(InlineKeyboardButton("💬 CONTACT SUPPORT", url=SUPPORT_URL))
     else:
-        text += "\nPlease contact support to receive your VIP invite link."
-    bot.send_message(user_id, text, parse_mode="Markdown", reply_markup=support_keyboard())
+        text += "\n\nPlease contact support to receive your VIP invite link."
+        kb = support_keyboard()
+    bot.send_message(user_id, text, parse_mode="Markdown", reply_markup=kb)
 
 # ============================================================
 # TELEGRAM HANDLERS
@@ -543,20 +643,7 @@ def home_callback(call):
 @bot.callback_query_handler(func=lambda call: call.data == "buy")
 def buy_callback(call):
     bot.answer_callback_query(call.id)
-    bot.send_message(
-        call.message.chat.id,
-        "⚡ *Vip*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🔒 Choose your Vip plan and step into exclusive content ✔️\n\n"
-        "💎 1 Month — ₹199\n"
-        "💎 3 Months — ₹499 (₹166/m, 16% cheaper)\n"
-        "💎 12 Months — ₹999 (₹83/m, 58% cheaper)\n\n"
-        "💎 Access our premium video collection\n"
-        "⚡️ Admin payment verification and approval required\n"
-        "🔒 Upgrade now and enjoy a true Vip experience.",
-        parse_mode="Markdown",
-        reply_markup=plan_menu()
-    )
+    send_plans(call.message.chat.id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("plan:"))
 def plan_callback(call):
@@ -582,6 +669,34 @@ def plan_callback(call):
             bot.delete_message(call.message.chat.id, loading_message.message_id)
         except Exception as delete_exc:
             log.info("Could not delete payment-link loading message: %s", delete_exc)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cancel:"))
+def cancel_payment_callback(call):
+    order_id = call.data.split(":", 1)[1]
+    result = cancel_order_safely(order_id, call.from_user.id)
+    if result == "cancelled":
+        bot.answer_callback_query(call.id, "Payment cancelled.")
+        try:
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        bot.send_message(
+            call.message.chat.id,
+            "❌ *PAYMENT CANCELLED*\n\n"
+            f"🆔 Order ID: `{order_id}`\n"
+            "You can select a plan again whenever you're ready.",
+            parse_mode="Markdown"
+        )
+        send_plans(call.message.chat.id)
+    elif result == "already_paid":
+        bot.answer_callback_query(call.id, "Payment appears paid. Send your screenshot; admin approval is still required.", show_alert=True)
+    elif result == "not_cancellable":
+        bot.answer_callback_query(call.id, "This order was already submitted or reviewed. Contact support if needed.", show_alert=True)
+    elif result == "status_unavailable":
+        bot.answer_callback_query(call.id, "Payment status could not be confirmed. Order was NOT cancelled. Try again or contact support.", show_alert=True)
+    else:
+        bot.answer_callback_query(call.id, "Order not found.", show_alert=True)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("check:"))
@@ -634,8 +749,11 @@ def reject_callback(call):
     try:
         bot.send_message(
             order["user_id"],
-            f"❌ Your payment/order was rejected.\nOrder ID: {order_id}\nPlease contact support.",
-            reply_markup=support_keyboard()
+            "❌ *PAYMENT REJECTED*\n\n"
+            "Unfortunately, your payment could not be verified.\n\n"
+            f"🆔 Order ID: `{order_id}`\n"
+            "Please contact support for assistance.",
+            parse_mode="Markdown", reply_markup=support_keyboard()
         )
         bot.edit_message_reply_markup(
             call.message.chat.id, call.message.message_id, reply_markup=None
@@ -691,10 +809,25 @@ def receive_payment_screenshot(message):
         screenshot_chat_id=message.chat.id
     )
     notify_admin_for_screenshot(order_id)
+    # Once a screenshot is submitted, disable payment/cancel controls while admin reviews it.
+    if row["qr_message_id"]:
+        try:
+            bot.edit_message_reply_markup(message.chat.id, row["qr_message_id"], reply_markup=None)
+        except Exception:
+            pass
     bot.reply_to(
         message,
-        f"📸 Screenshot received for Order ID {order_id}.\n\n"
-        "Admin will check the actual payment in the merchant/bank account. VIP access will be sent only after approval."
+        "📸 *PAYMENT SCREENSHOT RECEIVED!*\n\n"
+        "✅ Your screenshot has been submitted successfully.\n\n"
+        "*📋 ORDER DETAILS*\n"
+        f"🆔 Order ID: `{order_id}`\n"
+        f"💎 Plan: {row['plan_name']}\n"
+        f"💰 Amount: ₹{float(row['expected_amount']):.2f}\n\n"
+        "⏳ *Pending Verification*\n"
+        "Your payment is waiting for admin verification.\n"
+        "🔔 You will receive an update once your payment is approved or rejected.\n"
+        "⚠️ Please don't make another payment while verification is pending.",
+        parse_mode="Markdown"
     )
 
 
