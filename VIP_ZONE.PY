@@ -182,9 +182,9 @@ def support_keyboard():
 
 def plan_menu():
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("🎁 1 Month — ₹199", callback_data="plan:monthly"))
-    kb.row(InlineKeyboardButton("🎁 3 Months — ₹499", callback_data="plan:three_months"))
-    kb.row(InlineKeyboardButton("🎁 12 Months — ₹999", callback_data="plan:yearly"))
+    kb.row(InlineKeyboardButton("🎁 1 Month (30 days) ₹199", callback_data="plan:monthly"))
+    kb.row(InlineKeyboardButton("🎁 3 Months (90 days) 499", callback_data="plan:three_months"))
+    kb.row(InlineKeyboardButton("🎁 1 Yearly (365 days) ₹999", callback_data="plan:yearly"))
     kb.row(InlineKeyboardButton("⬅️ Back", callback_data="home"))
     return kb
 
