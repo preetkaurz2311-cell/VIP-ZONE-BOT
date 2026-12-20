@@ -268,7 +268,7 @@ def plans_menu(chat_id, message_id=None):
         "💎 3 Months — ₹499 (₹166/m 16%) cheaper\n"
         "💎 12 Months — ₹999 (₹83/m 58%) cheaper\n\n"
         "💎 Access our premium video collection\n"
-        "⚡️ Instant activation after purchase\n"
+        "⚡️ Instant activation after admin approval\n"
         "🔒 Upgrade now and enjoy a true Vip experience."
     )
 
